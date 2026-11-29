@@ -88,7 +88,7 @@ fn stamp() -> u64 {
         .unwrap_or(0)
 }
 
-fn video_line(m: &autovmaftarget::Meta) -> String {
+fn video_line(m: &autovmaftarget::Meta, cap_override: Option<u32>) -> String {
     let mut s = format!(
         "{}x{} | {:.3}fps | {}",
         m.width,
@@ -96,13 +96,18 @@ fn video_line(m: &autovmaftarget::Meta) -> String {
         m.fps,
         autovmaftarget::fmt_time(m.duration)
     );
+    let cap = cap_override.unwrap_or_else(|| autovmaftarget::auto_cap_kbps(m));
+    let cap_note = if cap_override.is_some() {
+        "手动上限"
+    } else {
+        "自动上限 = 原片 75%"
+    };
     match m.bitrate_kbps {
         Some(b) => s.push_str(&format!(
-            " | 原片 {:.1} Mbps（自动上限 {} kbps）",
-            b as f64 / 1000.0,
-            autovmaftarget::auto_cap_kbps(m)
+            " | 原片 {:.1} Mbps（{cap_note} {cap} kbps）",
+            b as f64 / 1000.0
         )),
-        None => s.push_str(" | 原片码率未知，上限退回阶梯最高档"),
+        None => s.push_str(&format!(" | 原片码率未知（{cap_note} {cap} kbps）")),
     }
     s
 }
@@ -192,7 +197,7 @@ fn main() -> Result<()> {
 
     if args.dry_run {
         let meta = autovmaftarget::probe_video(&cfg.ffprobe, &cfg.input)?;
-        println!("视频   : {}", video_line(&meta));
+        println!("视频   : {}", video_line(&meta, args.bitrate_max));
         return Ok(());
     }
 
@@ -201,7 +206,7 @@ fn main() -> Result<()> {
     if outcome.cancelled {
         println!("已停止，保留 {} 段已完成结果", rows.len());
     }
-    println!("\n视频   : {}", video_line(&meta));
+    println!("\n视频   : {}", video_line(&meta, args.bitrate_max));
 
     let out = args
         .out
