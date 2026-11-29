@@ -2,16 +2,26 @@
 name = "AutoVmafTarget"
 version = "0.1.0"
 edition = "2024"
-description = "Find the minimum AV1 NVENC bitrate that reaches a target VMAF on two 15s clips"
+description = "Find the minimum hardware-encoder bitrate that reaches a target VMAF on sampled clips"
 license = "MIT"
+
+[lib]
+name = "autovmaftarget"
+path = "src/lib.rs"
 
 [[bin]]
 name = "AutoVmafTarget"
 path = "src/main.rs"
 
+[[bin]]
+name = "AutoVmafTargetGui"
+path = "src/bin/gui.rs"
+
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+eframe = "0.37.0"
+rfd = "0.18.0"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"

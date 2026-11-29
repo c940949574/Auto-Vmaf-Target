@@ -12,15 +12,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build
-        run: cargo build --release --locked
+        run: cargo build --release
       - name: Test
         run: cargo test --release
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
           name: AutoVmafTarget-win64
-          path: target/release/AutoVmafTarget.exe
+          path: |
+            target/release/AutoVmafTarget.exe
+            target/release/AutoVmafTargetGui.exe
           if-no-files-found: error
 
   release:
@@ -35,4 +38,6 @@ jobs:
           name: AutoVmafTarget-win64
       - uses: softprops/action-gh-release@v2
         with:
-          files: AutoVmafTarget.exe
+          files: |
+            AutoVmafTarget.exe
+            AutoVmafTargetGui.exe

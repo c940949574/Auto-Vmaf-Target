@@ -1,0 +1,566 @@
+use autovmaftarget::{
+    detect_encoders, detect_models, find_ffmpeg, global_recommendation, probe_video,
+    recommend_model, run_search, version_line, EncoderInfo, Meta, ModelInfo, Row, SearchConfig,
+};
+use eframe::egui;
+use std::fs::File;
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::mpsc::{channel, Receiver, Sender};
+
+enum Ev {
+    Detected {
+        ffmpeg_path: PathBuf,
+        ffprobe_path: PathBuf,
+        ffmpeg_ver: String,
+        encoders: Vec<EncoderInfo>,
+        models: Vec<ModelInfo>,
+    },
+    Log(String),
+    Progress(f32),
+    Done(Vec<Row>, Meta),
+    Error(String),
+}
+
+struct App {
+    ffmpeg_path: PathBuf,
+    ffprobe_path: PathBuf,
+    ffmpeg_ver: String,
+    encoders: Vec<EncoderInfo>,
+    models: Vec<ModelInfo>,
+    detecting: bool,
+    video: Option<PathBuf>,
+    meta: Option<Meta>,
+    enc_idx: usize,
+    model_idx: usize,
+    threshold: f64,
+    clip: f64,
+    at_text: String,
+    use_center: bool,
+    preset: String,
+    tune: String,
+    max_iter: usize,
+    bitrate_min: u32,
+    bitrate_max: u32,
+    running: bool,
+    progress: f32,
+    log: Vec<String>,
+    rows: Vec<Row>,
+    rx: Receiver<Ev>,
+    tx: Sender<Ev>,
+}
+
+fn setup_fonts(ctx: &egui::Context) {
+    let paths = [
+        r"C:\Users\94094\AppData\Local\Microsoft\Windows\Fonts\MiSans VF.ttf",
+        r"C:\Windows\Fonts\msyh.ttc",
+        r"C:\Windows\Fonts\simhei.ttf",
+    ];
+    for p in paths {
+        if let Ok(bytes) = std::fs::read(p) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "cjk".to_owned(),
+                egui::FontData::from_owned(bytes).into(),
+            );
+            if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
+                f.insert(0, "cjk".to_owned());
+            }
+            if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Monospace) {
+                f.push("cjk".to_owned());
+            }
+            ctx.set_fonts(fonts);
+            break;
+        }
+    }
+}
+
+impl App {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        setup_fonts(&cc.egui_ctx);
+        let (tx, rx) = channel();
+        let tx2 = tx.clone();
+        std::thread::spawn(move || match find_ffmpeg(None) {
+            Ok((ff, fp)) => {
+                let ver = version_line(&ff);
+                let encoders = detect_encoders(&ff);
+                let models = detect_models(&ff);
+                let _ = tx2.send(Ev::Detected {
+                    ffmpeg_path: ff,
+                    ffprobe_path: fp,
+                    ffmpeg_ver: ver,
+                    encoders,
+                    models,
+                });
+            }
+            Err(e) => {
+                let _ = tx2.send(Ev::Error(format!("找不到 ffmpeg: {e:#}")));
+            }
+        });
+
+        Self {
+            ffmpeg_path: PathBuf::new(),
+            ffprobe_path: PathBuf::new(),
+            ffmpeg_ver: String::new(),
+            encoders: Vec::new(),
+            models: Vec::new(),
+            detecting: true,
+            video: None,
+            meta: None,
+            enc_idx: 0,
+            model_idx: 0,
+            threshold: 95.0,
+            clip: 15.0,
+            at_text: "00:05:15".to_string(),
+            use_center: true,
+            preset: "p6".to_string(),
+            tune: "hq".to_string(),
+            max_iter: 7,
+            bitrate_min: 0,
+            bitrate_max: 0,
+            running: false,
+            progress: 0.0,
+            log: Vec::new(),
+            rows: Vec::new(),
+            rx,
+            tx,
+        }
+    }
+
+    fn pick_video(&mut self) {
+        let Some(p) = rfd::FileDialog::new()
+            .add_filter("视频", &["mp4", "mkv", "mov", "avi", "webm", "ts", "flv"])
+            .pick_file()
+        else {
+            return;
+        };
+        match probe_video(&self.ffprobe_path, &p) {
+            Ok(m) => {
+                let rec = recommend_model(m.width, m.height, m.fps);
+                if let Some(i) = self
+                    .models
+                    .iter()
+                    .position(|x| x.usable && x.name == rec)
+                {
+                    self.model_idx = i;
+                }
+                self.log.push(format!(
+                    "视频: {}x{} {:.2}fps {}，推荐模型 {}",
+                    m.width,
+                    m.height,
+                    m.fps,
+                    autovmaftarget::fmt_time(m.duration),
+                    rec
+                ));
+                self.video = Some(p);
+                self.meta = Some(m);
+                self.rows.clear();
+            }
+            Err(e) => self.log.push(format!("读取视频失败: {e:#}")),
+        }
+    }
+
+    fn start(&mut self) {
+        let Some(video) = self.video.clone() else {
+            self.log.push("先选择视频".into());
+            return;
+        };
+        let Some(enc) = self.encoders.get(self.enc_idx).cloned() else {
+            self.log.push("没有可用编码器".into());
+            return;
+        };
+        let Some(model) = self.models.get(self.model_idx).cloned() else {
+            self.log.push("没有可用模型".into());
+            return;
+        };
+        let at: Vec<String> = self
+            .at_text
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let cfg = SearchConfig {
+            input: video,
+            ffmpeg: self.ffmpeg_path.clone(),
+            ffprobe: self.ffprobe_path.clone(),
+            at,
+            center: self.use_center,
+            clip: self.clip,
+            threshold: self.threshold,
+            model: model.name,
+            codec: enc.name,
+            preset: self.preset.clone(),
+            tune: self.tune.clone(),
+            bitrate_min: (self.bitrate_min > 0).then_some(self.bitrate_min),
+            bitrate_max: (self.bitrate_max > 0).then_some(self.bitrate_max),
+            max_iter: self.max_iter,
+        };
+
+        self.running = true;
+        self.progress = 0.0;
+        self.log.clear();
+        self.rows.clear();
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let prog_tx = tx.clone();
+            let res = run_search(
+                &cfg,
+                move |s| {
+                    let _ = log_tx.send(Ev::Log(s.to_string()));
+                },
+                move |p| {
+                    let _ = prog_tx.send(Ev::Progress(p));
+                },
+            );
+            match res {
+                Ok((meta, rows)) => {
+                    let _ = tx.send(Ev::Done(rows, meta));
+                }
+                Err(e) => {
+                    let _ = tx.send(Ev::Error(format!("{e:#}")));
+                }
+            }
+        });
+    }
+
+    fn export_csv(&mut self) {
+        if self.rows.is_empty() {
+            self.log.push("没有结果可导出".into());
+            return;
+        }
+        let Some(p) = rfd::FileDialog::new()
+            .set_file_name("autovmaf_result.csv")
+            .save_file()
+        else {
+            return;
+        };
+        let write = || -> std::io::Result<()> {
+            let mut f = File::create(&p)?;
+            writeln!(f, "{}", Row::csv_header())?;
+            for r in &self.rows {
+                writeln!(f, "{}", r.to_csv_line())?;
+            }
+            Ok(())
+        };
+        match write() {
+            Ok(()) => self.log.push(format!("已导出: {}", p.display())),
+            Err(e) => self.log.push(format!("导出失败: {e}")),
+        }
+    }
+
+    fn drain_events(&mut self) {
+        while let Ok(ev) = self.rx.try_recv() {
+            match ev {
+                Ev::Detected {
+                    ffmpeg_path,
+                    ffprobe_path,
+                    ffmpeg_ver,
+                    encoders,
+                    models,
+                } => {
+                    self.ffmpeg_path = ffmpeg_path;
+                    self.ffprobe_path = ffprobe_path;
+                    self.ffmpeg_ver = ffmpeg_ver;
+                    let usable_enc = encoders.iter().filter(|e| e.usable).count();
+                    let usable_model = models.iter().filter(|m| m.usable).count();
+                    self.encoders = encoders;
+                    self.models = models;
+                    self.enc_idx = self
+                        .encoders
+                        .iter()
+                        .position(|e| e.usable && e.name == "av1_nvenc")
+                        .or_else(|| self.encoders.iter().position(|e| e.usable))
+                        .unwrap_or(0);
+                    self.model_idx = self
+                        .models
+                        .iter()
+                        .position(|m| m.usable && m.name == "vmaf_v1.0.16_3d0h")
+                        .or_else(|| self.models.iter().position(|m| m.usable))
+                        .unwrap_or(0);
+                    self.detecting = false;
+                    self.log.push(format!(
+                        "检测完成：{usable_enc} 个可用硬件编码器，{usable_model} 个可用 VMAF 模型"
+                    ));
+                }
+                Ev::Log(s) => self.log.push(s),
+                Ev::Progress(p) => self.progress = p,
+                Ev::Done(rows, meta) => {
+                    self.rows = rows;
+                    self.meta = Some(meta);
+                    self.running = false;
+                    self.progress = 1.0;
+                }
+                Ev::Error(e) => {
+                    self.log.push(format!("错误: {e}"));
+                    self.running = false;
+                    self.detecting = false;
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.drain_events();
+        if self.detecting || self.running {
+            ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        }
+
+        egui::TopBottomPanel::top("header").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.heading("AutoVmafTarget");
+                ui.separator();
+                if self.detecting {
+                    ui.spinner();
+                    ui.label("正在检测本机硬件编码器与 VMAF 模型…");
+                } else {
+                    ui.label(egui::RichText::new(&self.ffmpeg_ver).small().weak());
+                }
+            });
+        });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(4.0);
+
+            ui.horizontal(|ui| {
+                if ui.button("选择视频…").clicked() {
+                    self.pick_video();
+                }
+                ui.label(
+                    self.video
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "未选择".into()),
+                );
+            });
+            if let Some(m) = &self.meta {
+                ui.label(format!(
+                    "{}x{} · {:.2}fps · {}",
+                    m.width,
+                    m.height,
+                    m.fps,
+                    autovmaftarget::fmt_time(m.duration)
+                ));
+            }
+
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                ui.label("编码器");
+                let current = self
+                    .encoders
+                    .get(self.enc_idx)
+                    .map(|e| e.label.clone())
+                    .unwrap_or_else(|| "—".into());
+                let mut new_idx = None;
+                egui::ComboBox::from_id_salt("enc").selected_text(current).show_ui(
+                    ui,
+                    |ui| {
+                        for (i, e) in self.encoders.iter().enumerate() {
+                            let text = if e.usable {
+                                e.label.clone()
+                            } else {
+                                format!("{}（{}）", e.label, e.note)
+                            };
+                            if ui
+                                .add_enabled(
+                                    e.usable,
+                                    egui::SelectableLabel::new(self.enc_idx == i, text),
+                                )
+                                .clicked()
+                            {
+                                new_idx = Some(i);
+                            }
+                        }
+                    },
+                );
+                if let Some(i) = new_idx {
+                    self.enc_idx = i;
+                }
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("目标 VMAF");
+                ui.add(egui::DragValue::new(&mut self.threshold).range(50.0..=100.0).speed(0.1));
+                ui.separator();
+                ui.label("模型");
+                let current = self
+                    .models
+                    .get(self.model_idx)
+                    .map(|m| {
+                        if m.usable {
+                            m.name.clone()
+                        } else {
+                            format!("{}（{}）", m.name, m.note)
+                        }
+                    })
+                    .unwrap_or_else(|| "—".into());
+                let mut new_idx = None;
+                egui::ComboBox::from_id_salt("model").selected_text(current).show_ui(
+                    ui,
+                    |ui| {
+                        for (i, m) in self.models.iter().enumerate() {
+                            let text = if m.usable {
+                                if m.note.is_empty() {
+                                    m.name.clone()
+                                } else {
+                                    format!("{}（{}）", m.name, m.note)
+                                }
+                            } else {
+                                format!("{}（{}）", m.name, m.note)
+                            };
+                            if ui
+                                .add_enabled(
+                                    m.usable,
+                                    egui::SelectableLabel::new(self.model_idx == i, text),
+                                )
+                                .clicked()
+                            {
+                                new_idx = Some(i);
+                            }
+                        }
+                    },
+                );
+                if let Some(i) = new_idx {
+                    self.model_idx = i;
+                }
+                if ui.button("按视频推荐").clicked() {
+                    if let Some(m) = &self.meta {
+                        let rec = recommend_model(m.width, m.height, m.fps);
+                        if let Some(i) = self
+                            .models
+                            .iter()
+                            .position(|x| x.usable && x.name == rec)
+                        {
+                            self.model_idx = i;
+                            self.log.push(format!("已按视频推荐模型: {rec}"));
+                        } else {
+                            self.log.push(format!("推荐模型 {rec} 不可用，保持当前选择"));
+                        }
+                    } else {
+                        self.log.push("先选择视频再推荐模型".into());
+                    }
+                }
+            });
+
+            egui::CollapsingHeader::new("高级参数").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("片段长度(s)");
+                    ui.add(egui::DragValue::new(&mut self.clip).range(2.0..=60.0).speed(0.5));
+                    ui.label("采样起点(逗号分隔)");
+                    ui.text_edit_singleline(&mut self.at_text);
+                    ui.checkbox(&mut self.use_center, "追加视频正中片段");
+                });
+                ui.horizontal(|ui| {
+                    ui.label("preset");
+                    ui.text_edit_singleline(&mut self.preset);
+                    ui.label("tune");
+                    ui.text_edit_singleline(&mut self.tune);
+                    ui.label("二分次数");
+                    ui.add(egui::DragValue::new(&mut self.max_iter).range(1..=12));
+                });
+                ui.horizontal(|ui| {
+                    ui.label("码率下限 kbps");
+                    ui.add(egui::DragValue::new(&mut self.bitrate_min).range(0..=200000));
+                    ui.label("上限 kbps");
+                    ui.add(egui::DragValue::new(&mut self.bitrate_max).range(0..=200000));
+                    ui.label("(0 = 自动)");
+                });
+            });
+
+            ui.separator();
+
+            ui.horizontal(|ui| {
+                let can_start = !self.running
+                    && !self.detecting
+                    && self.video.is_some()
+                    && !self.encoders.is_empty();
+                if ui
+                    .add_enabled(can_start, egui::Button::new("开始搜索"))
+                    .clicked()
+                {
+                    self.start();
+                }
+                if ui
+                    .add_enabled(!self.rows.is_empty(), egui::Button::new("导出 CSV"))
+                    .clicked()
+                {
+                    self.export_csv();
+                }
+                if self.running {
+                    ui.spinner();
+                    ui.label("搜索中…");
+                }
+            });
+
+            if self.running || self.progress > 0.0 {
+                ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+            }
+
+            ui.separator();
+            ui.label("结果");
+            egui::ScrollArea::vertical()
+                .max_height(160.0)
+                .id_salt("results")
+                .show(ui, |ui| {
+                    if self.rows.is_empty() {
+                        ui.weak("暂无结果");
+                    } else {
+                        egui::Grid::new("result_grid")
+                            .striped(true)
+                            .show(ui, |ui| {
+                                ui.strong("片段");
+                                ui.strong("起点");
+                                ui.strong("码率 kbps");
+                                ui.strong("VMAF");
+                                ui.strong("状态");
+                                ui.end_row();
+                                for r in &self.rows {
+                                    ui.label(&r.label);
+                                    ui.label(autovmaftarget::fmt_time(r.start));
+                                    ui.label(r.kbps.to_string());
+                                    ui.label(format!("{:.3}", r.vmaf));
+                                    ui.label(if r.pass { "达标" } else { "未达标" });
+                                    ui.end_row();
+                                }
+                            });
+                        if let Some(best) = global_recommendation(&self.rows) {
+                            ui.label(
+                                egui::RichText::new(format!("全局建议码率: {best} kbps"))
+                                    .strong(),
+                            );
+                        }
+                    }
+                });
+
+            ui.separator();
+            ui.label("日志");
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .stick_to_bottom(true)
+                .id_salt("log")
+                .show(ui, |ui| {
+                    for line in &self.log {
+                        ui.monospace(line);
+                    }
+                });
+        });
+    }
+}
+
+fn main() -> eframe::Result<()> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1000.0, 780.0])
+            .with_min_inner_size([760.0, 560.0]),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "AutoVmafTarget",
+        options,
+        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+    )
+}

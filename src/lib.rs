@@ -1,0 +1,775 @@
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{Duration, Instant};
+
+pub const FFMPEG_CANDIDATES: &[&str] = &[
+    r"E:\AI-models\ffmpeg-v1\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe",
+    r"E:\AI-models\_installers\_ffmpeg\ffmpeg-9.1-full_build\bin\ffmpeg.exe",
+];
+
+const HW_BACKENDS: &[&str] = &[
+    "nvenc",
+    "qsv",
+    "amf",
+    "vaapi",
+    "videotoolbox",
+    "mf",
+    "vulkan",
+    "d3d12va",
+];
+const HW_CODECS: &[&str] = &["av1", "hevc", "h264"];
+
+pub const MODEL_CANDIDATES: &[&str] = &[
+    "vmaf_v1.0.16_3d0h",
+    "vmaf_v1.0.16_5d0h",
+    "vmaf_v1.0.16_3d0h_2160",
+    "vmaf_v1.0.16_1d5h_2160",
+    "vmaf_v0.6.1",
+];
+
+#[derive(Clone, Debug)]
+pub struct Meta {
+    pub duration: f64,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct EncoderInfo {
+    pub name: String,
+    pub label: String,
+    pub usable: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModelInfo {
+    pub name: String,
+    pub usable: bool,
+    pub note: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct SearchConfig {
+    pub input: PathBuf,
+    pub ffmpeg: PathBuf,
+    pub ffprobe: PathBuf,
+    pub at: Vec<String>,
+    pub center: bool,
+    pub clip: f64,
+    pub threshold: f64,
+    pub model: String,
+    pub codec: String,
+    pub preset: String,
+    pub tune: String,
+    pub bitrate_min: Option<u32>,
+    pub bitrate_max: Option<u32>,
+    pub max_iter: usize,
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub clip: usize,
+    pub label: String,
+    pub start: f64,
+    pub end: f64,
+    pub kbps: u32,
+    pub model: String,
+    pub vmaf: f64,
+    pub pass: bool,
+    pub trials: Vec<(u32, f64)>,
+}
+
+impl Row {
+    pub fn csv_header() -> &'static str {
+        "clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,pass,trials"
+    }
+
+    pub fn to_csv_line(&self) -> String {
+        let trials = self
+            .trials
+            .iter()
+            .map(|(k, v)| format!("{k}:{v:.3}"))
+            .collect::<Vec<_>>()
+            .join(";");
+        format!(
+            "{},{},{:.3},{:.3},{},{},{:.3},{},{}",
+            self.clip,
+            self.label,
+            self.start,
+            self.end,
+            self.kbps,
+            self.model,
+            self.vmaf,
+            if self.pass { "yes" } else { "no" },
+            trials
+        )
+    }
+}
+
+#[derive(Deserialize)]
+struct ProbeOut {
+    streams: Vec<ProbeStream>,
+    format: ProbeFormat,
+}
+
+#[derive(Deserialize)]
+struct ProbeStream {
+    width: u32,
+    height: u32,
+    #[serde(default)]
+    avg_frame_rate: String,
+    #[serde(default)]
+    r_frame_rate: String,
+}
+
+#[derive(Deserialize)]
+struct ProbeFormat {
+    duration: String,
+}
+
+#[derive(Deserialize)]
+struct VmafLog {
+    pooled_metrics: PooledMetrics,
+}
+
+#[derive(Deserialize)]
+struct PooledMetrics {
+    vmaf: VmafScore,
+}
+
+#[derive(Deserialize)]
+struct VmafScore {
+    mean: f64,
+}
+
+pub fn parse_time(s: &str) -> Result<f64> {
+    let s = s.trim();
+    if s.contains(':') {
+        let parts: Vec<&str> = s.split(':').collect();
+        let nums: Result<Vec<f64>> = parts
+            .iter()
+            .map(|p| {
+                p.parse::<f64>()
+                    .map_err(|e| anyhow!("时间格式错误 {s}: {e}"))
+            })
+            .collect();
+        let n = nums?;
+        return match n.len() {
+            2 => Ok(n[0] * 60.0 + n[1]),
+            3 => Ok(n[0] * 3600.0 + n[1] * 60.0 + n[2]),
+            _ => Err(anyhow!("时间格式错误: {s}")),
+        };
+    }
+    s.parse::<f64>()
+        .map_err(|e| anyhow!("时间格式错误 {s}: {e}"))
+}
+
+fn parse_ratio(s: &str) -> Option<f64> {
+    let mut it = s.split('/');
+    let a: f64 = it.next()?.parse().ok()?;
+    let b: f64 = it.next()?.parse().ok()?;
+    if b == 0.0 {
+        None
+    } else {
+        Some(a / b)
+    }
+}
+
+pub fn fmt_time(sec: f64) -> String {
+    let total = sec.max(0.0) as u64;
+    let (h, m, s) = (total / 3600, (total / 60) % 60, total % 60);
+    format!("{h:02}:{m:02}:{s:02}")
+}
+
+pub fn coarse_rates(width: u32, height: u32) -> Vec<u32> {
+    let area = width as u64 * height as u64;
+    if area >= 3840 * 2160 {
+        vec![2000, 4000, 8000, 16000, 32000, 64000]
+    } else if area >= 2560 * 1440 {
+        vec![1500, 3000, 6000, 12000, 24000, 48000]
+    } else if area >= 1920 * 1080 {
+        vec![800, 1500, 3000, 6000, 12000, 24000]
+    } else if area >= 1280 * 720 {
+        vec![500, 1000, 2000, 4000, 8000, 16000]
+    } else {
+        vec![300, 600, 1200, 2400, 4800, 9600]
+    }
+}
+
+pub fn recommend_model(width: u32, height: u32, fps: f64) -> &'static str {
+    if width >= 3840 || height >= 2160 {
+        "vmaf_v1.0.16_1d5h_2160"
+    } else if fps >= 50.0 && width >= 1920 {
+        "vmaf_v1.0.16_5d0h"
+    } else {
+        "vmaf_v1.0.16_3d0h"
+    }
+}
+
+pub fn encoder_label(name: &str) -> String {
+    let (codec, backend) = name.split_once('_').unwrap_or((name, ""));
+    let c = match codec {
+        "av1" => "AV1",
+        "hevc" => "HEVC",
+        "h264" => "H.264",
+        other => other,
+    };
+    let b = match backend {
+        "nvenc" => "NVIDIA NVENC",
+        "qsv" => "Intel QSV",
+        "amf" => "AMD AMF",
+        "vaapi" => "VAAPI",
+        "videotoolbox" => "VideoToolbox",
+        "mf" => "MediaFoundation",
+        "vulkan" => "Vulkan",
+        "d3d12va" => "D3D12VA",
+        other => other,
+    };
+    format!("{c} · {b}")
+}
+
+pub fn is_hw_encoder(name: &str) -> bool {
+    HW_CODECS
+        .iter()
+        .any(|c| name.starts_with(&format!("{c}_")))
+        && HW_BACKENDS.iter().any(|b| name.ends_with(b))
+}
+
+fn run_cmd(cmd: &mut Command) -> Result<Output> {
+    let out = cmd
+        .output()
+        .with_context(|| format!("无法启动命令: {cmd:?}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let tail = err.lines().rev().take(15).collect::<Vec<_>>().join("\n");
+        bail!("命令失败: {cmd:?}\n{tail}");
+    }
+    Ok(out)
+}
+
+fn run_timeout(mut cmd: Command, secs: u64) -> Option<Output> {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    let mut child = cmd.spawn().ok()?;
+    let start = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return child.wait_with_output().ok(),
+            Ok(None) => {
+                if start.elapsed() >= Duration::from_secs(secs) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    let candidates: Vec<PathBuf> = match explicit {
+        Some(p) => vec![p.to_path_buf()],
+        None => FFMPEG_CANDIDATES.iter().map(PathBuf::from).collect(),
+    };
+    for exe in candidates {
+        if exe.is_file() {
+            let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
+            let probe = exe.with_file_name(probe_name);
+            return Ok((exe, probe));
+        }
+    }
+    bail!("找不到 ffmpeg；用 --ffmpeg 显式指定路径")
+}
+
+pub fn version_line(ffmpeg: &Path) -> String {
+    Command::new(ffmpeg)
+        .arg("-version")
+        .output()
+        .ok()
+        .and_then(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .next()
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_default()
+}
+
+pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
+    let out = run_cmd(
+        Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=width,height,r_frame_rate,avg_frame_rate:format=duration",
+                "-of",
+                "json",
+            ])
+            .arg(src),
+    )?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let data: ProbeOut = serde_json::from_str(&text).context("ffprobe JSON 解析失败")?;
+    let st = data
+        .streams
+        .first()
+        .ok_or_else(|| anyhow!("视频没有视频流"))?;
+    let rate = if !st.avg_frame_rate.is_empty() && st.avg_frame_rate != "0/0" {
+        &st.avg_frame_rate
+    } else {
+        &st.r_frame_rate
+    };
+    let fps = parse_ratio(rate).unwrap_or(30.0);
+    let duration: f64 = data.format.duration.parse().context("视频时长解析失败")?;
+    if duration <= 0.0 {
+        bail!("视频时长无效");
+    }
+    Ok(Meta {
+        duration,
+        width: st.width,
+        height: st.height,
+        fps,
+    })
+}
+
+pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
+    let out = match Command::new(ffmpeg)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+    {
+        Ok(o) => o,
+        Err(_) => return Vec::new(),
+    };
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut names: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        if f.len() >= 2 {
+            let name = f[1];
+            if is_hw_encoder(name) && !names.iter().any(|n| n == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+
+    names
+        .into_iter()
+        .map(|name| {
+            let mut cmd = Command::new(ffmpeg);
+            cmd.args([
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc=size=320x240:rate=1:duration=1",
+                "-frames:v",
+                "1",
+                "-vf",
+                "format=yuv420p",
+                "-c:v",
+                &name,
+                "-f",
+                "null",
+                "-",
+            ]);
+            let ok = run_timeout(cmd, 10)
+                .map(|o| o.status.success())
+                .unwrap_or(false);
+            EncoderInfo {
+                label: encoder_label(&name),
+                note: if ok {
+                    String::new()
+                } else {
+                    "硬件不支持或驱动不可用".into()
+                },
+                usable: ok,
+                name,
+            }
+        })
+        .collect()
+}
+
+pub fn detect_models(ffmpeg: &Path) -> Vec<ModelInfo> {
+    let work = std::env::temp_dir().join(format!("nvav1_probe_{}", std::process::id()));
+    let _ = fs::create_dir_all(&work);
+
+    let mut models = Vec::new();
+    for name in MODEL_CANDIDATES {
+        let mut cmd = Command::new(ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=1280x720:rate=1:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=1280x720:rate=1:duration=1",
+            "-lavfi",
+            &format!("libvmaf=model=version={name}"),
+            "-f",
+            "null",
+            "-",
+        ]);
+        let out = run_timeout(cmd, 20);
+        let (usable, note) = match out {
+            Some(o) => {
+                let err = String::from_utf8_lossy(&o.stderr).to_string();
+                if o.status.success() {
+                    (true, String::new())
+                } else if err.contains("could not load libvmaf model")
+                    || err.contains("no such built-in model")
+                {
+                    (false, "构建不支持".into())
+                } else if err.contains("too small") {
+                    (true, "需更高分辨率输入".into())
+                } else {
+                    (false, "探测失败".into())
+                }
+            }
+            None => (false, "探测超时".into()),
+        };
+        models.push(ModelInfo {
+            name: name.to_string(),
+            usable,
+            note,
+        });
+    }
+    let _ = fs::remove_dir_all(&work);
+    models
+}
+
+pub fn encode_clip(cfg: &SearchConfig, start: f64, kbps: u32, out: &Path) -> Result<()> {
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-nostdin")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-ss")
+        .arg(format!("{start:.3}"))
+        .arg("-t")
+        .arg(format!("{:.3}", cfg.clip))
+        .arg("-i")
+        .arg(&cfg.input)
+        .arg("-an")
+        .arg("-sn")
+        .arg("-dn")
+        .arg("-c:v")
+        .arg(&cfg.codec);
+    if cfg.codec.ends_with("nvenc") {
+        cmd.arg("-preset")
+            .arg(&cfg.preset)
+            .arg("-tune")
+            .arg(&cfg.tune)
+            .arg("-rc")
+            .arg("vbr");
+    }
+    cmd.arg("-b:v")
+        .arg(format!("{kbps}k"))
+        .arg("-maxrate")
+        .arg(format!("{}k", kbps * 3 / 2))
+        .arg("-bufsize")
+        .arg(format!("{}k", kbps * 2))
+        .arg("-pix_fmt")
+        .arg("yuv420p")
+        .arg("-fps_mode")
+        .arg("passthrough")
+        .arg("-y")
+        .arg(out);
+    run_cmd(&mut cmd)?;
+    Ok(())
+}
+
+pub fn measure_vmaf(
+    ffmpeg: &Path,
+    src: &Path,
+    enc: &Path,
+    start: f64,
+    clip: f64,
+    fps: f64,
+    work: &Path,
+    tag: &str,
+    model: &str,
+) -> Result<f64> {
+    let log_name = format!("vmaf_{tag}.json");
+    let log_path = work.join(&log_name);
+    let _ = fs::remove_file(&log_path);
+    let vf = format!(
+        "[0:v]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p[d];\
+         [1:v]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p[r];\
+         [d][r]libvmaf=model=version={model}:log_fmt=json:log_path={log_name}"
+    );
+    let mut cmd = Command::new(ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-nostdin")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(enc)
+        .arg("-ss")
+        .arg(format!("{start:.3}"))
+        .arg("-t")
+        .arg(format!("{clip:.3}"))
+        .arg("-i")
+        .arg(src)
+        .arg("-filter_complex")
+        .arg(vf)
+        .arg("-an")
+        .arg("-f")
+        .arg("null")
+        .arg("-")
+        .current_dir(work);
+    run_cmd(&mut cmd)?;
+    let text = fs::read_to_string(&log_path).context("libvmaf 未生成日志")?;
+    let log: VmafLog = serde_json::from_str(&text).context("VMAF JSON 解析失败")?;
+    Ok(log.pooled_metrics.vmaf.mean)
+}
+
+fn evaluate(
+    cfg: &SearchConfig,
+    meta: &Meta,
+    start: f64,
+    tag: u32,
+    work: &Path,
+    cache: &mut HashMap<u32, f64>,
+    trials: &mut Vec<(u32, f64)>,
+    kbps: u32,
+    log: &dyn Fn(&str),
+) -> Result<f64> {
+    if let Some(&v) = cache.get(&kbps) {
+        return Ok(v);
+    }
+    let enc = work.join(format!("enc_{tag}_{kbps}.mkv"));
+    encode_clip(cfg, start, kbps, &enc)?;
+    let score = measure_vmaf(
+        &cfg.ffmpeg,
+        &cfg.input,
+        &enc,
+        start,
+        cfg.clip,
+        meta.fps,
+        work,
+        &format!("{tag}_{kbps}"),
+        &cfg.model,
+    )?;
+    cache.insert(kbps, score);
+    trials.push((kbps, (score * 1000.0).round() / 1000.0));
+    log(&format!("{kbps:>6} kbps -> VMAF {score:.2}"));
+    let _ = fs::remove_file(&enc);
+    Ok(score)
+}
+
+fn search_one(
+    cfg: &SearchConfig,
+    meta: &Meta,
+    start: f64,
+    tag: u32,
+    work: &Path,
+    log: &dyn Fn(&str),
+) -> Result<(u32, f64, Vec<(u32, f64)>)> {
+    let mut rates = coarse_rates(meta.width, meta.height);
+    if let Some(min) = cfg.bitrate_min {
+        rates = if rates.iter().any(|&r| r >= min) {
+            rates.into_iter().filter(|&r| r >= min).collect()
+        } else {
+            vec![min]
+        };
+    }
+    if let Some(max) = cfg.bitrate_max {
+        rates = if rates.iter().any(|&r| r <= max) {
+            rates.into_iter().filter(|&r| r <= max).collect()
+        } else {
+            vec![max]
+        };
+    }
+    if rates.is_empty() {
+        bail!("码率范围为空");
+    }
+
+    let mut cache: HashMap<u32, f64> = HashMap::new();
+    let mut trials: Vec<(u32, f64)> = Vec::new();
+
+    let mut found: Option<u32> = None;
+    for &r in &rates {
+        let s = evaluate(cfg, meta, start, tag, work, &mut cache, &mut trials, r, log)?;
+        if s >= cfg.threshold {
+            found = Some(r);
+            break;
+        }
+    }
+    let mut hi = match found {
+        Some(x) => x,
+        None => {
+            let last = *rates.last().unwrap();
+            return Ok((last, cache[&last], trials));
+        }
+    };
+
+    let idx = rates.iter().position(|&r| r == hi).unwrap_or(0);
+    let mut lo = if idx > 0 {
+        rates[idx - 1]
+    } else {
+        (rates[0] / 4).max(50)
+    };
+    if idx == 0 {
+        while lo >= 50 {
+            let s = evaluate(
+                cfg, meta, start, tag, work, &mut cache, &mut trials, lo, log,
+            )?;
+            if s < cfg.threshold {
+                break;
+            }
+            hi = lo;
+            lo = (lo / 2).max(50);
+        }
+    }
+
+    for _ in 0..cfg.max_iter {
+        if hi <= lo || hi - lo <= (hi as f64 * 0.02).max(50.0) as u32 {
+            break;
+        }
+        let mut mid = (lo + hi) / 2;
+        if mid <= 0 || cache.contains_key(&mid) {
+            mid += 1;
+            if mid >= hi || cache.contains_key(&mid) {
+                break;
+            }
+        }
+        let s = evaluate(
+            cfg, meta, start, tag, work, &mut cache, &mut trials, mid, log,
+        )?;
+        if s >= cfg.threshold {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    Ok((hi, cache[&hi], trials))
+}
+
+pub fn run_search<F, G>(cfg: &SearchConfig, log: F, progress: G) -> Result<(Meta, Vec<Row>)>
+where
+    F: Fn(&str),
+    G: Fn(f32),
+{
+    if !cfg.input.is_file() {
+        bail!("输入文件不存在: {}", cfg.input.display());
+    }
+    let meta = probe_video(&cfg.ffprobe, &cfg.input)?;
+
+    let mut times: Vec<(String, f64)> = Vec::new();
+    if cfg.at.is_empty() {
+        times.push(("00:05:15".to_string(), parse_time("00:05:15")?));
+    } else {
+        for spec in &cfg.at {
+            times.push((spec.clone(), parse_time(spec)?));
+        }
+    }
+    if cfg.center {
+        times.push((
+            "center".to_string(),
+            (meta.duration - cfg.clip).max(0.0) / 2.0,
+        ));
+    }
+    times.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    for (label, start) in &times {
+        if *start < 0.0 || *start + cfg.clip > meta.duration + 1e-6 {
+            bail!(
+                "片段 {label} 越界: {} ~ {} (视频时长 {})",
+                fmt_time(*start),
+                fmt_time(*start + cfg.clip),
+                fmt_time(meta.duration)
+            );
+        }
+    }
+
+    let total = times.len().max(1);
+    let work = tempfile::tempdir().context("创建临时目录失败")?;
+    let mut rows = Vec::new();
+    for (i, (label, start)) in times.iter().enumerate() {
+        log(&format!(
+            "\n[{}/{}] {} @ {}",
+            i + 1,
+            total,
+            label,
+            fmt_time(*start)
+        ));
+        progress(i as f32 / total as f32);
+        let (kbps, vmaf, trials) = search_one(cfg, &meta, *start, i as u32, work.path(), &log)?;
+        let pass = vmaf >= cfg.threshold;
+        log(&format!(
+            "  => {} {} kbps, VMAF {:.2}",
+            if pass { "达标" } else { "未达标" },
+            kbps,
+            vmaf
+        ));
+        rows.push(Row {
+            clip: i + 1,
+            label: label.clone(),
+            start: *start,
+            end: *start + cfg.clip,
+            kbps,
+            model: cfg.model.clone(),
+            vmaf,
+            pass,
+            trials,
+        });
+        progress((i + 1) as f32 / total as f32);
+    }
+    Ok((meta, rows))
+}
+
+pub fn global_recommendation(rows: &[Row]) -> Option<u32> {
+    rows.iter().filter(|r| r.pass).map(|r| r.kbps).max()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_time() {
+        assert_eq!(parse_time("00:05:15").unwrap(), 315.0);
+        assert_eq!(parse_time("5:15").unwrap(), 315.0);
+        assert_eq!(parse_time("1:02:03").unwrap(), 3723.0);
+        assert!(parse_time("abc").is_err());
+    }
+
+    #[test]
+    fn test_coarse_rates() {
+        assert_eq!(coarse_rates(1920, 1080)[0], 800);
+        assert_eq!(coarse_rates(3840, 2160)[0], 2000);
+    }
+
+    #[test]
+    fn test_recommend_model() {
+        assert_eq!(recommend_model(3840, 2160, 24.0), "vmaf_v1.0.16_1d5h_2160");
+        assert_eq!(recommend_model(1920, 1080, 60.0), "vmaf_v1.0.16_5d0h");
+        assert_eq!(recommend_model(1280, 720, 30.0), "vmaf_v1.0.16_3d0h");
+    }
+
+    #[test]
+    fn test_encoder_filter() {
+        assert!(is_hw_encoder("av1_nvenc"));
+        assert!(is_hw_encoder("hevc_qsv"));
+        assert!(!is_hw_encoder("libx264"));
+        assert!(!is_hw_encoder("libsvtav1"));
+    }
+}
