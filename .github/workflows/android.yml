@@ -1,0 +1,42 @@
+name: Android APK
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust target
+        run: |
+          rustup target add aarch64-linux-android
+          cargo install cargo-apk --locked
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install NDK
+        run: sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+
+      - name: Check (cross-compile)
+        working-directory: android
+        run: cargo check --target aarch64-linux-android
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+
+      - name: Build APK
+        working-directory: android
+        run: cargo apk build --release --target aarch64-linux-android
+        env:
+          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AutoVmafTarget-android-arm64
+          path: android/target/release/apk/*.apk
+          if-no-files-found: error
