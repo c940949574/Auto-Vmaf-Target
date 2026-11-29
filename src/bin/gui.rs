@@ -166,6 +166,11 @@ impl App {
     }
 
     fn pick_video(&mut self) {
+        if self.detecting || self.ffprobe_path.as_os_str().is_empty() {
+            self.log
+                .push("ffmpeg 仍在检测中，请等顶部提示消失后再选择视频".into());
+            return;
+        }
         let Some(p) = rfd::FileDialog::new()
             .add_filter("视频", &["mp4", "mkv", "mov", "avi", "webm", "ts", "flv"])
             .pick_file()
@@ -388,7 +393,10 @@ impl eframe::App for App {
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
-                if ui.button("选择视频…").clicked() {
+                if ui
+                    .add_enabled(!self.detecting, egui::Button::new("选择视频…"))
+                    .clicked()
+                {
                     self.pick_video();
                 }
                 ui.label(

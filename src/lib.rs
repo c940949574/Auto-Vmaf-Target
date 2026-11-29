@@ -488,98 +488,121 @@ pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
         }
     }
 
-    names
-        .into_iter()
-        .map(|(name, kind)| {
-            let mut cmd = Command::new(ffmpeg);
-            cmd.args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-f",
-                "lavfi",
-                "-i",
-                "testsrc=size=320x240:rate=1:duration=1",
-                "-frames:v",
-                "1",
-                "-vf",
-                "format=yuv420p",
-                "-c:v",
-                &name,
-                "-f",
-                "null",
-                "-",
-            ]);
-            let ok = run_timeout(cmd, 10)
-                .map(|o| o.status.success())
-                .unwrap_or(false);
-            EncoderInfo {
-                label: encoder_label(&name),
-                kind,
-                note: if ok {
-                    String::new()
-                } else if kind == EncoderKind::Hardware {
-                    "硬件不支持或驱动不可用".into()
-                } else {
-                    "构建缺少该编码器".into()
-                },
-                usable: ok,
-                name,
-            }
-        })
-        .collect()
+    let mut infos: Vec<EncoderInfo> = Vec::new();
+    for chunk in names.chunks(4) {
+        let batch: Vec<EncoderInfo> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|(name, kind)| {
+                    s.spawn(move || {
+                        let mut cmd = Command::new(ffmpeg);
+                        cmd.args([
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "testsrc=size=320x240:rate=1:duration=1",
+                            "-frames:v",
+                            "1",
+                            "-vf",
+                            "format=yuv420p",
+                            "-c:v",
+                        ])
+                        .arg(name)
+                        .args(["-f", "null", "-"]);
+                        let ok = run_timeout(cmd, 15)
+                            .map(|o| o.status.success())
+                            .unwrap_or(false);
+                        EncoderInfo {
+                            label: encoder_label(name),
+                            kind: *kind,
+                            note: if ok {
+                                String::new()
+                            } else if *kind == EncoderKind::Hardware {
+                                "硬件不支持或驱动不可用".into()
+                            } else {
+                                "构建缺少该编码器".into()
+                            },
+                            usable: ok,
+                            name: name.clone(),
+                        }
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| EncoderInfo {
+                    name: String::new(),
+                    label: "探测线程异常".into(),
+                    kind: EncoderKind::Software,
+                    usable: false,
+                    note: "panic".into(),
+                }))
+                .collect()
+        });
+        infos.extend(batch);
+    }
+    infos
 }
 
 pub fn detect_models(ffmpeg: &Path) -> Vec<ModelInfo> {
-    let work = std::env::temp_dir().join(format!("nvav1_probe_{}", std::process::id()));
-    let _ = fs::create_dir_all(&work);
-
     let mut models = Vec::new();
-    for name in MODEL_CANDIDATES {
-        let mut cmd = Command::new(ffmpeg);
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=1280x720:rate=1:duration=1",
-            "-f",
-            "lavfi",
-            "-i",
-            "testsrc=size=1280x720:rate=1:duration=1",
-            "-lavfi",
-            &format!("libvmaf=model=version={name}"),
-            "-f",
-            "null",
-            "-",
-        ]);
-        let out = run_timeout(cmd, 20);
-        let (usable, note) = match out {
-            Some(o) => {
-                let err = String::from_utf8_lossy(&o.stderr).to_string();
-                if o.status.success() {
-                    (true, String::new())
-                } else if err.contains("could not load libvmaf model")
-                    || err.contains("no such built-in model")
-                {
-                    (false, "构建不支持".into())
-                } else if err.contains("too small") {
-                    (true, "需更高分辨率输入".into())
-                } else {
-                    (false, "探测失败".into())
-                }
-            }
-            None => (false, "探测超时".into()),
-        };
-        models.push(ModelInfo {
-            name: name.to_string(),
-            usable,
-            note,
+    for chunk in MODEL_CANDIDATES.chunks(3) {
+        let batch: Vec<ModelInfo> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|name| {
+                    s.spawn(move || {
+                        let n: &str = name;
+                        let mut cmd = Command::new(ffmpeg);
+                        cmd.args([
+                            "-hide_banner",
+                            "-loglevel",
+                            "error",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "testsrc=size=1280x720:rate=1:duration=1",
+                            "-f",
+                            "lavfi",
+                            "-i",
+                            "testsrc=size=1280x720:rate=1:duration=1",
+                            "-lavfi",
+                        ])
+                        .arg(format!("libvmaf=model=version={n}"))
+                        .args(["-f", "null", "-"]);
+                        let out = run_timeout(cmd, 30);
+                        let (usable, note) = match out {
+                            Some(o) => {
+                                let err = String::from_utf8_lossy(&o.stderr).to_string();
+                                if o.status.success() {
+                                    (true, String::new())
+                                } else if err.contains("could not load libvmaf model")
+                                    || err.contains("no such built-in model")
+                                {
+                                    (false, "构建不支持".into())
+                                } else if err.contains("too small") {
+                                    (true, "需更高分辨率输入".into())
+                                } else {
+                                    (false, "探测失败".into())
+                                }
+                            }
+                            None => (false, "探测超时".into()),
+                        };
+                        ModelInfo {
+                            name: n.to_string(),
+                            usable,
+                            note,
+                        }
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
         });
+        models.extend(batch);
     }
-    let _ = fs::remove_dir_all(&work);
     models
 }
 
