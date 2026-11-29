@@ -14,7 +14,7 @@ jobs:
       - name: Install build deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build nasm yasm pkg-config
+          sudo apt-get install -y cmake ninja-build nasm yasm pkg-config meson
 
       - name: Pick NDK
         run: |
