@@ -57,6 +57,9 @@ struct App {
     clip: f64,
     at_text: String,
     use_center: bool,
+    /// 随机片段数（0 = 关闭，用 at_text + 正中）
+    random_clips: usize,
+    seed: u64,
     preset: String,
     tune: String,
     max_iter: usize,
@@ -79,6 +82,8 @@ struct App {
     full_out_dir: Option<PathBuf>,
     /// 勾选则把压缩成品留在输出目录，不勾则压到临时目录（测完随程序退出清理）
     full_keep: bool,
+    /// 搜索出达标码率后，自动用它压全片
+    auto_full: bool,
     /// 最近一次压缩成品路径（不保留时指向临时目录里的文件）
     full_out: Option<PathBuf>,
     /// 不保留时的临时目录，按住以便测量阶段还能读到文件
@@ -201,13 +206,16 @@ impl App {
             clip: 15.0,
             at_text: "00:05:15".to_string(),
             use_center: true,
+            random_clips: 0,
+            seed: 1,
             preset: String::new(),
             tune: "hq".to_string(),
             max_iter: 7,
             parallel: 0,
-            m_xpsnr: true,
+            // SSIM 便宜（同一趟解码 +5~10%）默认开；XPSNR 要拆两路 +30~40%，默认关
+            m_xpsnr: false,
             m_psnr: true,
-            m_ssim: false,
+            m_ssim: true,
             metrics_avail: MetricSet::NONE,
             bitrate_min: 0,
             bitrate_max: 0,
@@ -220,6 +228,7 @@ impl App {
             full_skip: 10,
             full_out_dir: None,
             full_keep: true,
+            auto_full: false,
             full_out: None,
             full_temp: None,
             full_encoding: false,
@@ -281,12 +290,20 @@ impl App {
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
+        // 随机片段模式忽略手动起点与正中片段
+        let random = (self.random_clips > 0)
+            .then(|| autovmaftarget::RandomClips::new(self.random_clips, self.seed));
+        let (at, center) = if random.is_some() {
+            (Vec::new(), false)
+        } else {
+            (at, self.use_center)
+        };
         Some(SearchConfig {
             input: video,
             ffmpeg: self.ffmpeg_path.clone(),
             ffprobe: self.ffprobe_path.clone(),
             at,
-            center: self.use_center,
+            center,
             clip: self.clip,
             threshold: self.threshold,
             model: model.name,
@@ -305,6 +322,7 @@ impl App {
             },
             target: self.target,
             clip_skip: self.clip_skip.max(1),
+            random,
             cancel: Some(self.cancel.clone()),
         })
     }
@@ -572,6 +590,18 @@ impl App {
                         self.log.push("已停止搜索，保留已完成结果".into());
                     } else {
                         self.progress = 1.0;
+                    }
+                    // 达标后自动压全片：勾了就紧接着跑，不用再点按钮
+                    if self.auto_full && !cancelled {
+                        if global_recommendation(&self.rows).is_some() {
+                            self.log.push(format!(
+                                "自动全片压缩：使用建议码率 {} kbps",
+                                self.full_kbps
+                            ));
+                            self.start_full_encode();
+                        } else {
+                            self.log.push("没有达标片段，跳过自动全片压缩".into());
+                        }
                     }
                 }
                 Ev::FullEncoded(out) => {
@@ -852,6 +882,16 @@ impl eframe::App for App {
                             .range(2.0..=60.0)
                             .speed(0.5),
                     );
+                    if self.clip < 8.0 {
+                        ui.label(
+                            egui::RichText::new("短片段下硬件 VBR 可能不收敛")
+                                .small()
+                                .color(egui::Color32::from_rgb(220, 150, 40)),
+                        )
+                        .on_hover_text(
+                            "实测 5s 片段用 av1_nvenc 压 900k 只出 596k、QP 反而更高；10s 起正常",
+                        );
+                    }
                     ui.label("片段抽样");
                     ui.add(
                         egui::DragValue::new(&mut self.clip_skip)
@@ -859,9 +899,51 @@ impl eframe::App for App {
                             .suffix(" 帧取 1"),
                     )
                     .on_hover_text("1 = 逐帧比较（默认）；调大更快，但跳帧会让 VMAF 偏高");
-                    ui.label("采样起点(逗号分隔)");
-                    ui.text_edit_singleline(&mut self.at_text);
-                    ui.checkbox(&mut self.use_center, "追加视频正中片段");
+                    ui.separator();
+                    ui.label("随机片段");
+                    ui.add(
+                        egui::DragValue::new(&mut self.random_clips)
+                            .range(0..=30)
+                            .suffix(" 段"),
+                    )
+                    .on_hover_text(
+                        ">0 时按 seed 分层随机取整片片段（覆盖全片），忽略下面的手动起点；0 = 关闭",
+                    );
+                    ui.add_enabled(
+                        self.random_clips > 0,
+                        egui::DragValue::new(&mut self.seed)
+                            .range(1..=999_999)
+                            .prefix("seed "),
+                    )
+                    .on_hover_text("同 seed + 同段数 + 同时长 → 起点完全一致，可复现");
+                });
+                ui.horizontal(|ui| {
+                    if self.random_clips > 0 {
+                        let mut line = format!(
+                            "随机模式：{} 段 × {:.1}s，忽略手动起点",
+                            self.random_clips, self.clip
+                        );
+                        if let Some(m) = &self.meta {
+                            let rc = autovmaftarget::RandomClips::new(self.random_clips, self.seed);
+                            let starts = autovmaftarget::random_starts(m.duration, self.clip, rc);
+                            let head: Vec<String> = starts
+                                .iter()
+                                .take(3)
+                                .map(|s| autovmaftarget::fmt_time(*s))
+                                .collect();
+                            if !head.is_empty() {
+                                line.push_str(&format!("；起点预览 {}", head.join(" / ")));
+                                if starts.len() > 3 {
+                                    line.push_str(" …");
+                                }
+                            }
+                        }
+                        ui.label(egui::RichText::new(line).small().weak());
+                    } else {
+                        ui.label("采样起点(逗号分隔)");
+                        ui.text_edit_singleline(&mut self.at_text);
+                        ui.checkbox(&mut self.use_center, "追加视频正中片段");
+                    }
                 });
                 ui.horizontal(|ui| {
                     let codec = self
@@ -1107,6 +1189,10 @@ impl eframe::App for App {
                     ui.label("测量中…");
                 }
             });
+            ui.checkbox(&mut self.auto_full, "搜索出达标码率后自动压全片")
+                .on_hover_text(
+                    "搜索一结束就用建议码率开始全片压缩；没有达标片段时不启动，也不会覆盖已有成品",
+                );
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.full_keep, "输出压缩后全片")
                     .on_hover_text(

@@ -36,6 +36,14 @@ struct Args {
     #[arg(long)]
     at: Vec<String>,
 
+    /// 随机片段数（分层随机覆盖全片；>0 时忽略 --at/--center，每段时长仍由 --clip 决定）
+    #[arg(long, default_value_t = 0)]
+    random_clips: usize,
+
+    /// 随机采样种子（同 seed + 同段数 + 同时长 → 起点完全一致）
+    #[arg(long, default_value_t = 1)]
+    seed: u64,
+
     /// 不取视频正中间那段
     #[arg(long)]
     no_center: bool,
@@ -88,12 +96,20 @@ struct Args {
     #[arg(long)]
     no_psnr: bool,
 
-    /// 额外计算 SSIM（ffmpeg ssim 滤镜，与命令行 -lavfi ssim 数值一致）
+    /// 不计算 SSIM（默认开；同一趟解码的并行分支，实测 +5~10%）
     #[arg(long)]
+    no_ssim: bool,
+
+    /// 兼容旧参数：SSIM 现在默认开，传它不改变任何行为
+    #[arg(long, hide = true)]
     ssim: bool,
 
-    /// 不计算 XPSNR
+    /// 额外计算 XPSNR（默认关；要拆两路输出，实测 +30~40%）
     #[arg(long)]
+    xpsnr: bool,
+
+    /// 兼容旧参数：XPSNR 现在默认关，传它不改变任何行为
+    #[arg(long, hide = true)]
     no_xpsnr: bool,
 
     /// 输出 CSV 路径
@@ -203,22 +219,22 @@ fn main() -> Result<()> {
     let target = TargetMetric::parse(&args.metric)
         .ok_or_else(|| anyhow!("未知判定指标 {}，可选 vmaf / ssim / both", args.metric))?;
     let avail = autovmaftarget::detect_metrics(&ffmpeg);
-    let need_ssim = args.ssim || target.needs_ssim();
+    let need_ssim = !args.no_ssim || target.needs_ssim();
     if target.needs_ssim() && !avail.ssim {
         bail!("该 ffmpeg 不带 ssim 滤镜，无法按 SSIM 判定；改用 --metric vmaf 或换带 ssim 的构建");
     }
     let metrics = autovmaftarget::MetricSet {
-        xpsnr: !args.no_xpsnr && avail.xpsnr,
+        xpsnr: args.xpsnr && avail.xpsnr,
         psnr: !args.no_psnr && avail.psnr,
         ssim: need_ssim && avail.ssim,
     };
     if !args.no_psnr && !avail.psnr {
         println!("注意   : 该 ffmpeg 的 libvmaf 不带 psnr 特征，PSNR 已跳过");
     }
-    if args.ssim && !avail.ssim {
+    if need_ssim && !avail.ssim {
         println!("注意   : 该 ffmpeg 不带 ssim 滤镜，SSIM 已跳过");
     }
-    if !args.no_xpsnr && !avail.xpsnr {
+    if args.xpsnr && !avail.xpsnr {
         println!("注意   : 该 ffmpeg 不带 xpsnr 滤镜，XPSNR 已跳过");
     }
     println!(
@@ -255,6 +271,8 @@ fn main() -> Result<()> {
         metrics,
         target,
         clip_skip: args.clip_skip,
+        random: (args.random_clips > 0)
+            .then(|| autovmaftarget::RandomClips::new(args.random_clips, args.seed)),
         cancel: None,
     };
 
@@ -279,6 +297,14 @@ fn main() -> Result<()> {
         }
         if plan.times.is_empty() {
             bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
+        }
+        if let Some(rc) = cfg.random {
+            println!(
+                "随机   : {} 段 × {:.1}s，seed {}（分层随机，同 seed 可复现；忽略 --at/--center）",
+                rc.count.max(1),
+                cfg.clip,
+                rc.seed
+            );
         }
         println!("\n采样计划（{} 段 × {:.1}s）", plan.times.len(), clip);
         for (i, (label, start)) in plan.times.iter().enumerate() {

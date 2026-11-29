@@ -124,6 +124,32 @@ impl TargetMetric {
     }
 }
 
+/// 随机片段采样：把可用时间轴分层，每层内用固定种子取一个起点。
+/// 同一 seed / 段数 / 片段长度 / 视频时长 → 起点完全一致，可复现。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RandomClips {
+    pub count: usize,
+    pub seed: u64,
+}
+
+impl RandomClips {
+    pub fn new(count: usize, seed: u64) -> Self {
+        Self {
+            count: count.max(1),
+            seed,
+        }
+    }
+}
+
+/// splitmix64：只用来生成采样起点，避免为一点随机数引入额外依赖。
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
     pub input: PathBuf,
@@ -148,6 +174,8 @@ pub struct SearchConfig {
     pub target: TargetMetric,
     /// 片段测量抽样：每 N 帧比 1 帧（1 = 逐帧）；影响所测 VMAF 数值，默认 1
     pub clip_skip: u32,
+    /// 随机片段采样；设置后忽略 `at` / `center`
+    pub random: Option<RandomClips>,
     /// 外部取消标志
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -261,9 +289,11 @@ pub struct MetricSet {
 impl Default for MetricSet {
     fn default() -> Self {
         Self {
-            xpsnr: true,
+            // XPSNR 要拆两路 + 第二个输出，实测 +30~40%，默认关
+            xpsnr: false,
             psnr: true,
-            ssim: false,
+            // SSIM 只在同一趟解码里多挂一个分支，+5~10%，默认开
+            ssim: true,
         }
     }
 }
@@ -1712,21 +1742,55 @@ pub fn effective_clip(meta: &Meta, clip: f64) -> f64 {
     }
 }
 
-/// 采样计划：默认 05:15 + 正中；按起点去重，并剔除越界片段。
+/// 分层随机起点：把 `[0, duration-clip]` 均分 count 段，每段内用固定种子取一个起点。
+/// 分层保证覆盖全片（不会全挤在开头），固定种子保证同一视频每次结果一致。
+pub fn random_starts(duration: f64, clip: f64, rc: RandomClips) -> Vec<f64> {
+    let span = duration - clip;
+    if !(span > 0.0) {
+        return Vec::new();
+    }
+    let count = rc.count.max(1);
+    let seg = span / count as f64;
+    let mut state = rc.seed;
+    (0..count)
+        .map(|i| {
+            let lo = seg * i as f64;
+            let r = (splitmix64(&mut state) >> 11) as f64 / (1u64 << 53) as f64;
+            (lo + r * seg).min(span)
+        })
+        .collect()
+}
+
+/// 采样计划：默认 05:15 + 正中；给了 `random` 则改为分层随机片段。
+/// 按起点去重，并剔除越界片段。
 pub fn sampling_plan(cfg: &SearchConfig, meta: &Meta) -> Result<SamplingPlan> {
     let mut times: Vec<(String, f64)> = Vec::new();
-    if cfg.at.is_empty() {
-        times.push(("00:05:15".to_string(), parse_time("00:05:15")?));
-    } else {
-        for spec in &cfg.at {
-            times.push((spec.clone(), parse_time(spec)?));
+    if let Some(rc) = cfg.random {
+        let starts = random_starts(meta.duration, cfg.clip, rc);
+        if starts.is_empty() {
+            bail!(
+                "随机采样失败：视频 {:.1}s 容不下 {:.1}s 片段",
+                meta.duration,
+                cfg.clip
+            );
         }
-    }
-    if cfg.center {
-        times.push((
-            "center".to_string(),
-            (meta.duration - cfg.clip).max(0.0) / 2.0,
-        ));
+        for (i, s) in starts.into_iter().enumerate() {
+            times.push((format!("r{}", i + 1), s));
+        }
+    } else {
+        if cfg.at.is_empty() {
+            times.push(("00:05:15".to_string(), parse_time("00:05:15")?));
+        } else {
+            for spec in &cfg.at {
+                times.push((spec.clone(), parse_time(spec)?));
+            }
+        }
+        if cfg.center {
+            times.push((
+                "center".to_string(),
+                (meta.duration - cfg.clip).max(0.0) / 2.0,
+            ));
+        }
     }
     times.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
@@ -2020,6 +2084,15 @@ where
         log("判定指标含 SSIM，已自动启用 SSIM 计算");
         cfg.metrics.ssim = true;
     }
+    // 实测：5s 片段的 NVENC VBR 速率控制不收敛（目标 900k 压出 596k、QP 反而更高），
+    // 二分会被这种非单调拖偏。10s 起行为正常，这里只提示不拦截。
+    if cfg.clip < 8.0 && is_hw_encoder(&cfg.codec) {
+        log(&format!(
+            "注意：片段仅 {:.1}s，硬件编码器在短片段上 VBR 可能不收敛（目标码率更高、实际输出反而更低），\
+             建议片段 ≥10s 或增加段数",
+            cfg.clip
+        ));
+    }
     let new_clip = effective_clip(&meta, cfg.clip);
     if (new_clip - cfg.clip).abs() > 1e-9 {
         log(&format!(
@@ -2029,6 +2102,14 @@ where
         cfg.clip = new_clip;
     }
 
+    if let Some(rc) = cfg.random {
+        log(&format!(
+            "随机采样：{} 段 × {:.1}s，seed {}（分层随机，同 seed 可复现；忽略 --at/--center）",
+            rc.count.max(1),
+            cfg.clip,
+            rc.seed
+        ));
+    }
     let plan = sampling_plan(&cfg, &meta)?;
     for note in &plan.skipped {
         log(note);
@@ -2272,6 +2353,7 @@ mod tests {
             },
             target: TargetMetric::Vmaf,
             clip_skip: 1,
+            random: None,
             cancel: None,
         }
     }
@@ -2353,6 +2435,43 @@ mod tests {
         let plan = sampling_plan(&cfg, &test_meta(100.0, None)).unwrap();
         assert_eq!(plan.times.len(), 1);
         assert!(plan.skipped.iter().any(|s| s.contains("05:15")));
+    }
+
+    #[test]
+    fn test_random_clips_are_stable_and_stratified() {
+        let (dur, clip) = (600.0, 5.0);
+        let rc = RandomClips::new(6, 42);
+        let a = random_starts(dur, clip, rc);
+        let b = random_starts(dur, clip, rc);
+        assert_eq!(a, b, "同 seed 必须完全一致");
+        assert_eq!(a.len(), 6);
+
+        // 每段落进自己的分层区间：覆盖全片、不会全挤在一头
+        let seg = (dur - clip) / 6.0;
+        for (i, s) in a.iter().enumerate() {
+            let lo = seg * i as f64;
+            assert!(
+                *s >= lo - 1e-9 && *s <= lo + seg + 1e-9,
+                "第 {i} 段起点 {s} 越出自己的区间 [{lo}, {}]",
+                lo + seg
+            );
+        }
+
+        // 换 seed 就换一组起点
+        let c = random_starts(dur, clip, RandomClips::new(6, 43));
+        assert_ne!(a, c);
+
+        // 时间轴放不下片段时返回空
+        assert!(random_starts(3.0, 5.0, rc).is_empty());
+
+        // 计划里用 r1..rN 标签，并忽略手动起点
+        let mut cfg = test_cfg();
+        cfg.clip = clip;
+        cfg.random = Some(rc);
+        let plan = sampling_plan(&cfg, &test_meta(dur, None)).unwrap();
+        assert_eq!(plan.times.len(), 6);
+        assert_eq!(plan.times[0].0, "r1");
+        assert!(plan.times.iter().all(|(l, _)| !l.contains("center")));
     }
 
     #[test]
@@ -2530,7 +2649,7 @@ mod tests {
         };
         assert_eq!(all.describe(), "VMAF+PSNR+SSIM+XPSNR");
         assert_eq!(MetricSet::NONE.describe(), "VMAF");
-        assert_eq!(MetricSet::default().describe(), "VMAF+PSNR+XPSNR");
+        assert_eq!(MetricSet::default().describe(), "VMAF+PSNR+SSIM");
     }
 
     #[test]
