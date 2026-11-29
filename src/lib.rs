@@ -68,6 +68,62 @@ pub struct ModelInfo {
     pub note: String,
 }
 
+/// 二分判定用哪个指标。SSIM 按 ×100 折算到与 VMAF 同一 0–100 标尺。
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum TargetMetric {
+    #[default]
+    Vmaf,
+    Ssim,
+    /// 两个都算，取较低者（等价于两个都要达标）
+    Both,
+}
+
+impl TargetMetric {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Vmaf => "VMAF",
+            Self::Ssim => "SSIM×100",
+            Self::Both => "VMAF/SSIM 取低",
+        }
+    }
+
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "vmaf" => Some(Self::Vmaf),
+            "ssim" => Some(Self::Ssim),
+            "both" | "all" | "min" => Some(Self::Both),
+            _ => None,
+        }
+    }
+
+    /// 该目标是否需要算 SSIM
+    pub fn needs_ssim(self) -> bool {
+        !matches!(self, Self::Vmaf)
+    }
+
+    /// 参与判定的分数（0–100）。SSIM 缺失时返回 None。
+    pub fn score(self, s: &Score) -> Option<f64> {
+        match self {
+            Self::Vmaf => Some(s.vmaf),
+            Self::Ssim => s.ssim.map(|v| v * 100.0),
+            Self::Both => s.ssim.map(|v| s.vmaf.min(v * 100.0)),
+        }
+    }
+
+    pub fn passes(self, s: &Score, threshold: f64) -> bool {
+        self.score(s).is_some_and(|v| v >= threshold)
+    }
+
+    /// UI 提示：阈值的含义
+    pub fn threshold_hint(self) -> &'static str {
+        match self {
+            Self::Vmaf => "VMAF 0–100",
+            Self::Ssim => "SSIM×100（0.9000 记作 90）",
+            Self::Both => "两者都 ≥ 该值（取较低者比）",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
     pub input: PathBuf,
@@ -88,6 +144,10 @@ pub struct SearchConfig {
     pub parallel: usize,
     /// 附加质量指标（只记录，不参与二分判断）；构建不支持时由 detect_metrics 过滤
     pub metrics: MetricSet,
+    /// 二分判定用哪个指标（VMAF / SSIM / 两者取低）
+    pub target: TargetMetric,
+    /// 片段测量抽样：每 N 帧比 1 帧（1 = 逐帧）；影响所测 VMAF 数值，默认 1
+    pub clip_skip: u32,
     /// 外部取消标志
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -100,7 +160,14 @@ impl SearchConfig {
             bail!("片段长度必须是 ≥1 的有限秒数（当前 {}）", self.clip);
         }
         if !self.threshold.is_finite() || !(0.0..=100.0).contains(&self.threshold) {
-            bail!("VMAF 阈值必须落在 0–100（当前 {}）", self.threshold);
+            bail!(
+                "目标阈值必须落在 0–100（当前 {}；当前判定指标 {}）",
+                self.threshold,
+                self.target.label()
+            );
+        }
+        if self.clip_skip == 0 {
+            bail!("片段抽样必须是 ≥1 的帧数间隔（1 = 逐帧）");
         }
         if self.max_iter == 0 {
             bail!("--max-iter 至少为 1；0 会让搜索退化成只做粗扫");
@@ -227,7 +294,10 @@ impl MetricSet {
 /// 单个码率点的测量结果。附加指标只记录，不参与二分判断。
 #[derive(Clone, Copy, Debug)]
 pub struct Trial {
+    /// 目标码率（喂给编码器的）
     pub kbps: u32,
+    /// 实际压出来的平均码率（文件大小 ÷ 片段时长）
+    pub actual_kbps: u32,
     pub vmaf: f64,
     pub xpsnr: Option<f64>,
     pub psnr: Option<f64>,
@@ -242,8 +312,10 @@ pub struct Score {
     pub xpsnr: Option<f64>,
     /// PSNR 平均值，按 4:1:1 的 MSE 加权还原
     pub psnr: Option<f64>,
-    /// SSIM（libvmaf 的 float_ssim）
+    /// SSIM（ffmpeg ssim 滤镜的平均值）
     pub ssim: Option<f64>,
+    /// 片段压完后换算出的实际码率（kbps）；0 = 未统计
+    pub actual_kbps: u32,
 }
 
 impl Score {
@@ -259,6 +331,9 @@ impl Score {
         if let Some(v) = self.ssim {
             out.push_str(&format!(" | SSIM {v:.4}"));
         }
+        if self.actual_kbps > 0 {
+            out.push_str(&format!(" | 实际 {} kbps", self.actual_kbps));
+        }
         out
     }
 
@@ -266,6 +341,7 @@ impl Score {
         let round = |v: Option<f64>| v.map(|x| (x * 1000.0).round() / 1000.0);
         Trial {
             kbps,
+            actual_kbps: self.actual_kbps,
             vmaf: (self.vmaf * 1000.0).round() / 1000.0,
             xpsnr: round(self.xpsnr),
             psnr: round(self.psnr),
@@ -287,7 +363,10 @@ pub struct Row {
     pub label: String,
     pub start: f64,
     pub end: f64,
+    /// 目标码率（最终选中点，也是全片压缩要用的值）
     pub kbps: u32,
+    /// 该码率下实际压出的平均码率
+    pub actual_kbps: u32,
     pub model: String,
     pub vmaf: f64,
     pub xpsnr: Option<f64>,
@@ -309,7 +388,7 @@ pub fn csv_field(value: &str) -> String {
 
 impl Row {
     pub fn csv_header() -> &'static str {
-        "clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials"
+        "clip,label,start_sec,end_sec,bitrate_kbps,actual_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials"
     }
 
     pub fn to_csv_line(&self) -> String {
@@ -317,9 +396,14 @@ impl Row {
             .trials
             .iter()
             .map(|t| {
-                // 固定列位：码率:VMAF:XPSNR:PSNR:SSIM，未启用的留空
+                // 固定列位：目标码率/实际码率:VMAF:XPSNR:PSNR:SSIM，未启用的留空
+                let rate = if t.actual_kbps > 0 {
+                    format!("{}/{}", t.kbps, t.actual_kbps)
+                } else {
+                    t.kbps.to_string()
+                };
                 let mut parts = vec![
-                    t.kbps.to_string(),
+                    rate,
                     format!("{:.3}", t.vmaf),
                     fmt_opt(t.xpsnr),
                     fmt_opt(t.psnr),
@@ -333,12 +417,13 @@ impl Row {
             .collect::<Vec<_>>()
             .join(";");
         format!(
-            "{},{},{:.3},{:.3},{},{},{:.3},{},{},{},{},{}",
+            "{},{},{:.3},{:.3},{},{},{},{:.3},{},{},{},{},{}",
             self.clip,
             csv_field(&self.label),
             self.start,
             self.end,
             self.kbps,
+            self.actual_kbps,
             csv_field(&self.model),
             self.vmaf,
             fmt_opt(self.xpsnr),
@@ -1221,10 +1306,9 @@ impl FullReport {
     }
 }
 
-/// 默认整片输出路径：源文件同目录，`<原名>_<编码器>_<码率>k.mkv`。
+/// 整片输出路径（指定目录）：`<原名>_<编码器>_<码率>k.mkv`。
 /// 重名自动加序号，绝不覆盖已有文件。
-pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
-    let dir = src.parent().unwrap_or_else(|| Path::new("."));
+pub fn default_full_output_in(dir: &Path, src: &Path, codec: &str, kbps: u32) -> PathBuf {
     let stem = src
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -1237,6 +1321,12 @@ pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
         n += 1;
     }
     cand
+}
+
+/// 默认整片输出路径：源文件同目录，`<原名>_<编码器>_<码率>k.mkv`。
+pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
+    let dir = src.parent().unwrap_or_else(|| Path::new("."));
+    default_full_output_in(dir, src, codec, kbps)
 }
 
 /// 整片压缩：视频按给定码率重编，音频直接 copy。
@@ -1319,15 +1409,36 @@ pub fn full_verify(
         fmt_time(meta.duration)
     ));
     encode_full(cfg, kbps, out, log)?;
+    full_measure_only(cfg, out, Some(kbps), skip, log)
+}
 
+/// 只做整片测量：对已存在的整片成品算 VMAF/PSNR（默认每 10 帧取 1 帧）。
+/// `kbps` 为 `None` 时按成品文件大小 / 时长反推实际平均码率当作目标码率。
+pub fn full_measure_only(
+    cfg: &SearchConfig,
+    out: &Path,
+    kbps: Option<u32>,
+    skip: u32,
+    log: &dyn Fn(&str),
+) -> Result<FullReport> {
+    if !cfg.input.is_file() {
+        bail!("参考原片不存在: {}", cfg.input.display());
+    }
+    if !out.is_file() {
+        bail!("待测量文件不存在: {}", out.display());
+    }
+    // 用成品自身的时长/帧率算实际码率：压缩过程被截断时也能对得上
+    let meta = probe_video(&cfg.ffprobe, out).or_else(|_| probe_video(&cfg.ffprobe, &cfg.input))?;
     let out_bytes = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
     let actual_kbps = if meta.duration > 0.0 {
         ((out_bytes as f64 * 8.0 / meta.duration) / 1000.0).round() as u32
     } else {
         0
     };
+    let kbps = kbps.unwrap_or(actual_kbps);
     log(&format!(
-        "输出 {:.1} MB，实际平均 {} kbps，开始全片测量（每 {} 帧取 1 帧）…",
+        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧）…",
+        out.display(),
         out_bytes as f64 / 1_048_576.0,
         actual_kbps,
         skip.max(1)
@@ -1365,7 +1476,7 @@ pub fn full_verify(
     })
 }
 
-/// 一次解码同时算 VMAF 和选定的附加指标（片段用，逐帧比较）。
+/// 一次解码同时算 VMAF 和选定的附加指标（片段用，逐帧或按 skip 抽样比较）。
 #[allow(clippy::too_many_arguments)]
 pub fn measure_quality(
     ffmpeg: &Path,
@@ -1376,8 +1487,20 @@ pub fn measure_quality(
     tag: &str,
     model: &str,
     metrics: MetricSet,
+    skip: u32,
 ) -> Result<Score> {
-    measure_impl(ffmpeg, ref_clip, enc, fps, work, tag, model, metrics, 1).map(|(s, _)| s)
+    measure_impl(
+        ffmpeg,
+        ref_clip,
+        enc,
+        fps,
+        work,
+        tag,
+        model,
+        metrics,
+        skip.max(1),
+    )
+    .map(|(s, _)| s)
 }
 
 /// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
@@ -1527,9 +1650,22 @@ fn measure_impl(
             xpsnr,
             psnr,
             ssim,
+            actual_kbps: 0,
         },
         frames,
     ))
+}
+
+/// 编码产物的实际平均码率（kbps）：文件大小 ÷ 片段秒数。
+/// 片段时长用切片段时的时长，误差在 ±1 帧，足够看清编码器有没有偏离目标码率。
+fn clip_actual_kbps(path: &Path, seconds: f64) -> u32 {
+    if !(seconds > 0.0) {
+        return 0;
+    }
+    match fs::metadata(path) {
+        Ok(m) => ((m.len() as f64 * 8.0 / seconds) / 1000.0).round() as u32,
+        Err(_) => 0,
+    }
 }
 
 fn evaluate(
@@ -1548,7 +1684,7 @@ fn evaluate(
     }
     let enc = work.join(format!("enc_{tag}_{kbps}.mkv"));
     encode_clip(cfg, ref_clip, kbps, &enc)?;
-    let score = measure_quality(
+    let mut score = measure_quality(
         &cfg.ffmpeg,
         ref_clip,
         &enc,
@@ -1557,7 +1693,9 @@ fn evaluate(
         &format!("{tag}_{kbps}"),
         &cfg.model,
         cfg.metrics,
+        cfg.clip_skip,
     )?;
+    score.actual_kbps = clip_actual_kbps(&enc, cfg.clip);
     cache.insert(kbps, score);
     trials.push(score.to_trial(kbps));
     log(&format!("{kbps:>6} kbps -> {}", score.summary()));
@@ -1677,7 +1815,7 @@ fn eval_points(
                     s.spawn(move || -> Result<(u32, Score)> {
                         let enc = work.join(format!("enc_{tag}_{kbps}.mkv"));
                         encode_clip(cfg, ref_clip, kbps, &enc)?;
-                        let score = measure_quality(
+                        let mut score = measure_quality(
                             &cfg.ffmpeg,
                             ref_clip,
                             &enc,
@@ -1686,7 +1824,9 @@ fn eval_points(
                             &format!("{tag}_{kbps}"),
                             &cfg.model,
                             cfg.metrics,
+                            cfg.clip_skip,
                         )?;
+                        score.actual_kbps = clip_actual_kbps(&enc, cfg.clip);
                         let _ = fs::remove_file(&enc);
                         Ok((kbps, score))
                     })
@@ -1731,7 +1871,7 @@ fn search_one(
         for &(k, s) in &res {
             cache.insert(k, s);
             trials.push(s.to_trial(k));
-            if found.is_none() && s.vmaf >= cfg.threshold {
+            if found.is_none() && cfg.target.passes(&s, cfg.threshold) {
                 found = Some(k);
             }
         }
@@ -1769,7 +1909,7 @@ fn search_one(
                 lo,
                 log,
             )?;
-            if s.vmaf < cfg.threshold {
+            if !cfg.target.passes(&s, cfg.threshold) {
                 break;
             }
             hi = lo;
@@ -1806,7 +1946,7 @@ fn search_one(
             mid,
             log,
         )?;
-        if s.vmaf >= cfg.threshold {
+        if cfg.target.passes(&s, cfg.threshold) {
             hi = mid;
         } else {
             lo = mid;
@@ -1834,7 +1974,7 @@ fn search_one(
             probe,
             log,
         )?;
-        if s.vmaf >= cfg.threshold {
+        if cfg.target.passes(&s, cfg.threshold) {
             best = probe;
         } else {
             lo = probe;
@@ -1854,7 +1994,7 @@ fn search_one(
             probe_up,
             log,
         )?;
-        if s.vmaf >= cfg.threshold {
+        if cfg.target.passes(&s, cfg.threshold) {
             best = probe_up;
         }
     }
@@ -1875,6 +2015,11 @@ where
     log(&bitrate_source_note(&meta, cfg.bitrate_max));
 
     let mut cfg = cfg.clone();
+    // 判定指标含 SSIM 时必须真的算 SSIM，否则判定会永远拿到 None
+    if cfg.target.needs_ssim() && !cfg.metrics.ssim {
+        log("判定指标含 SSIM，已自动启用 SSIM 计算");
+        cfg.metrics.ssim = true;
+    }
     let new_clip = effective_clip(&meta, cfg.clip);
     if (new_clip - cfg.clip).abs() > 1e-9 {
         log(&format!(
@@ -1892,6 +2037,12 @@ where
         bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
     }
     let rate_plan = bitrate_plan(&cfg, &meta)?;
+    log(&format!(
+        "判定指标: {} ≥ {}（片段抽样 每 {} 帧取 1）",
+        cfg.target.label(),
+        cfg.threshold,
+        cfg.clip_skip
+    ));
     log(&format!(
         "码率候选: {} kbps（上限 {} / 下限 {}）",
         rate_plan
@@ -1929,7 +2080,7 @@ where
 
         match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), &log) {
             Ok((kbps, score, trials)) => {
-                let pass = score.vmaf >= cfg.threshold;
+                let pass = cfg.target.passes(&score, cfg.threshold);
                 log(&format!(
                     "  => {} {} kbps, {}",
                     if pass { "达标" } else { "未达标" },
@@ -1942,6 +2093,7 @@ where
                     start: *start,
                     end: *start + cfg.clip,
                     kbps,
+                    actual_kbps: score.actual_kbps,
                     model: cfg.model.clone(),
                     vmaf: score.vmaf,
                     xpsnr: score.xpsnr,
@@ -1985,7 +2137,7 @@ pub fn recommendation_caveat(rows: &[Row]) -> Option<String> {
         .collect::<Vec<_>>()
         .join("、");
     Some(format!(
-        "注意：{} 段未达标（{}）。全局建议只覆盖达标片段，不代表全片都能达到目标 VMAF。",
+        "注意：{} 段未达标（{}）。全局建议只覆盖达标片段，不代表全片都能达到目标质量分。",
         failed.len(),
         names
     ))
@@ -2118,6 +2270,8 @@ mod tests {
                 psnr: true,
                 ssim: true,
             },
+            target: TargetMetric::Vmaf,
+            clip_skip: 1,
             cancel: None,
         }
     }
@@ -2138,13 +2292,14 @@ mod tests {
         assert_eq!(csv_field("a,b"), "\"a,b\"");
         assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
         assert_eq!(csv_field("a\nb"), "\"a\nb\"");
-        // 带逗号的标签必须整列保持 9 个字段的形态
+        // 带逗号的标签必须整列保持固定字段数（否则 CSV 列会错位）
         let mut row = Row {
             clip: 1,
             label: "a,b".into(),
             start: 0.0,
             end: 15.0,
             kbps: 1000,
+            actual_kbps: 987,
             model: "m".into(),
             vmaf: 95.0,
             xpsnr: Some(42.0),
@@ -2153,6 +2308,7 @@ mod tests {
             pass: true,
             trials: vec![Trial {
                 kbps: 1000,
+                actual_kbps: 987,
                 vmaf: 95.0,
                 xpsnr: Some(42.0),
                 psnr: Some(40.0),
@@ -2161,6 +2317,8 @@ mod tests {
         };
         let line = row.to_csv_line();
         assert!(line.contains("\"a,b\""));
+        // 实际码率也进了 CSV
+        assert!(line.contains("1000/987"), "{line}");
         row.label = "ok".into();
         assert!(!row.to_csv_line().contains('"'));
     }
@@ -2313,6 +2471,57 @@ mod tests {
     }
 
     #[test]
+    fn test_full_output_goes_to_chosen_dir() {
+        let base = std::env::temp_dir().join(format!("fullout_dir{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("in");
+        let out_dir = base.join("out");
+        std::fs::create_dir_all(&src_dir).unwrap();
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let src = src_dir.join("rec.mkv");
+        std::fs::write(&src, b"x").unwrap();
+
+        let p = default_full_output_in(&out_dir, &src, "av1_nvenc", 2000);
+        assert_eq!(p.parent().unwrap(), out_dir.as_path());
+        assert_eq!(p.file_name().unwrap(), "rec_av1_nvenc_2000k.mkv");
+        // 文件名里的码率能被读回来
+        assert!(p.to_string_lossy().ends_with("_2000k.mkv"));
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_target_metric_pass_rules() {
+        let s = Score {
+            vmaf: 95.0,
+            xpsnr: None,
+            psnr: None,
+            ssim: Some(0.9600),
+            actual_kbps: 0,
+        };
+        // VMAF 只看 VMAF
+        assert!(TargetMetric::Vmaf.passes(&s, 95.0));
+        assert!(!TargetMetric::Vmaf.passes(&s, 95.1));
+        // SSIM 按 ×100 折算
+        assert!(TargetMetric::Ssim.passes(&s, 96.0));
+        assert!(!TargetMetric::Ssim.passes(&s, 96.1));
+        // 两者取低：VMAF 95 与 SSIM 96 里取 95
+        assert!(TargetMetric::Both.passes(&s, 95.0));
+        assert!(!TargetMetric::Both.passes(&s, 95.5));
+        assert_eq!(TargetMetric::Both.score(&s), Some(95.0));
+
+        // SSIM 缺失时只有 VMAF 能判定
+        let no_ssim = Score { ssim: None, ..s };
+        assert!(TargetMetric::Vmaf.passes(&no_ssim, 90.0));
+        assert!(!TargetMetric::Ssim.passes(&no_ssim, 90.0));
+        assert!(!TargetMetric::Both.passes(&no_ssim, 90.0));
+
+        assert_eq!(TargetMetric::parse("SSIM"), Some(TargetMetric::Ssim));
+        assert_eq!(TargetMetric::parse("both"), Some(TargetMetric::Both));
+        assert_eq!(TargetMetric::parse("x"), None);
+    }
+
+    #[test]
     fn test_metric_set_describe() {
         let all = MetricSet {
             xpsnr: true,
@@ -2332,6 +2541,7 @@ mod tests {
             start: 0.0,
             end: 15.0,
             kbps: 1000,
+            actual_kbps: 1000,
             model: "m".into(),
             vmaf: 95.0,
             xpsnr: None,

@@ -1,12 +1,13 @@
 use autovmaftarget::{
-    EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, default_preset,
-    detect_encoders, detect_metrics, detect_models, find_ffmpeg, global_recommendation,
-    has_libvmaf, preset_choices, probe_video, recommend_model, run_search, version_line,
+    EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, TargetMetric,
+    default_full_output_in, default_preset, detect_encoders, detect_metrics, detect_models,
+    encode_full, find_ffmpeg, full_measure_only, global_recommendation, has_libvmaf,
+    preset_choices, probe_video, recommend_model, run_search, version_line,
 };
 use eframe::egui;
 use std::fs::File;
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -28,7 +29,10 @@ enum Ev {
         meta: Meta,
         cancelled: bool,
     },
-    FullDone(Box<FullReport>),
+    /// 整片压缩完成，附成品路径
+    FullEncoded(PathBuf),
+    /// 整片测量完成
+    FullMeasured(Box<FullReport>),
     FullErr(String),
     Error(String),
 }
@@ -46,6 +50,10 @@ struct App {
     enc_idx: usize,
     model_idx: usize,
     threshold: f64,
+    /// 二分判定指标：VMAF / SSIM / 两者取低
+    target: TargetMetric,
+    /// 片段测量抽样：每 N 帧取 1 帧
+    clip_skip: u32,
     clip: f64,
     at_text: String,
     use_center: bool,
@@ -67,7 +75,16 @@ struct App {
     rows: Vec<Row>,
     full_kbps: u32,
     full_skip: u32,
-    full_running: bool,
+    /// 整片输出目录；None = 源视频所在目录
+    full_out_dir: Option<PathBuf>,
+    /// 勾选则把压缩成品留在输出目录，不勾则压到临时目录（测完随程序退出清理）
+    full_keep: bool,
+    /// 最近一次压缩成品路径（不保留时指向临时目录里的文件）
+    full_out: Option<PathBuf>,
+    /// 不保留时的临时目录，按住以便测量阶段还能读到文件
+    full_temp: Option<tempfile::TempDir>,
+    full_encoding: bool,
+    full_measuring: bool,
     full_report: Option<FullReport>,
     rx: Receiver<Ev>,
     tx: Sender<Ev>,
@@ -82,6 +99,14 @@ fn reveal_in_explorer(path: &std::path::Path) {
         let arg = format!("/select,\"{}\"", path.display());
         let _ = std::process::Command::new("explorer").arg(arg).spawn();
     }
+}
+
+/// 从 `<原名>_<编码器>_<码率>k.mkv` / `..._1852k-2.mkv` 里读回目标码率
+fn kbps_from_name(p: &Path) -> Option<u32> {
+    let stem = p.file_stem()?.to_string_lossy().to_string();
+    let tail = stem.rsplit('_').next()?;
+    let tail = tail.split('-').next()?;
+    tail.strip_suffix('k')?.parse().ok()
 }
 
 fn font_candidates() -> Vec<PathBuf> {
@@ -171,6 +196,8 @@ impl App {
             enc_idx: 0,
             model_idx: 0,
             threshold: 90.0,
+            target: TargetMetric::Vmaf,
+            clip_skip: 1,
             clip: 15.0,
             at_text: "00:05:15".to_string(),
             use_center: true,
@@ -191,7 +218,12 @@ impl App {
             rows: Vec::new(),
             full_kbps: 0,
             full_skip: 10,
-            full_running: false,
+            full_out_dir: None,
+            full_keep: true,
+            full_out: None,
+            full_temp: None,
+            full_encoding: false,
+            full_measuring: false,
             full_report: None,
             rx,
             show_docs: false,
@@ -228,6 +260,11 @@ impl App {
                 self.video = Some(p);
                 self.meta = Some(m);
                 self.rows.clear();
+                // 换视频后旧的成品/报告不再对应，输出目录回到「跟随源视频」
+                self.full_out = None;
+                self.full_temp = None;
+                self.full_report = None;
+                self.full_out_dir = None;
             }
             Err(e) => self.log.push(format!("读取视频失败: {e:#}")),
         }
@@ -263,8 +300,11 @@ impl App {
             metrics: MetricSet {
                 xpsnr: self.m_xpsnr && self.metrics_avail.xpsnr,
                 psnr: self.m_psnr && self.metrics_avail.psnr,
-                ssim: self.m_ssim && self.metrics_avail.ssim,
+                // 判定指标含 SSIM 时必须算 SSIM，勾选框没勾也要打开
+                ssim: (self.m_ssim || self.target.needs_ssim()) && self.metrics_avail.ssim,
             },
+            target: self.target,
+            clip_skip: self.clip_skip.max(1),
             cancel: Some(self.cancel.clone()),
         })
     }
@@ -309,8 +349,8 @@ impl App {
         });
     }
 
-    /// 用当前码率把整片压一遍，再测全片 VMAF/PSNR
-    fn start_full(&mut self) {
+    /// 全片压缩：按当前码率把整片压一遍，成品放到输出目录或临时目录
+    fn start_full_encode(&mut self) {
         let Some(cfg) = self.make_cfg() else {
             self.log.push("先选择视频、可用编码器和模型".into());
             return;
@@ -321,17 +361,55 @@ impl App {
                 .push("整片码率为 0：先跑一次搜索，或手动填一个码率".into());
             return;
         }
-        let skip = self.full_skip.max(1);
-        let out = autovmaftarget::default_full_output(&cfg.input, &cfg.codec, kbps);
-        if out.exists() {
-            self.log
-                .push(format!("输出已存在，拒绝覆盖：{}", out.display()));
-            return;
-        }
-        self.full_running = true;
+
+        let out = if self.full_keep {
+            let dir = match &self.full_out_dir {
+                Some(d) => d.clone(),
+                None => cfg
+                    .input
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .to_path_buf(),
+            };
+            if !dir.is_dir() {
+                self.log.push(format!("输出目录不可用：{}", dir.display()));
+                return;
+            }
+            default_full_output_in(&dir, &cfg.input, &cfg.codec, kbps)
+        } else {
+            // 不保留成品：压到临时目录，本次运行内可继续测量，退出时自动清理
+            let td = match tempfile::tempdir() {
+                Ok(t) => t,
+                Err(e) => {
+                    self.log.push(format!("创建临时目录失败: {e}"));
+                    return;
+                }
+            };
+            let stem = cfg
+                .input
+                .file_stem()
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_else(|| "output".to_string());
+            let p = td
+                .path()
+                .join(format!("{stem}_{}_{}k.mkv", cfg.codec, kbps));
+            self.full_temp = Some(td);
+            p
+        };
+
+        self.full_encoding = true;
         self.full_report = None;
-        self.log
-            .push(format!("开始整片压缩：{kbps} kbps，输出 {}", out.display()));
+        self.full_out = None;
+        self.log.push(format!(
+            "开始全片压缩：{} kbps -> {}{}",
+            kbps,
+            out.display(),
+            if self.full_keep {
+                ""
+            } else {
+                "（临时文件，退出后清理）"
+            }
+        ));
 
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -339,9 +417,51 @@ impl App {
             let logger = move |s: &str| {
                 let _ = log_tx.send(Ev::Log(s.to_string()));
             };
-            match autovmaftarget::full_verify(&cfg, kbps, &out, skip, &logger) {
+            match encode_full(&cfg, kbps, &out, &logger) {
+                Ok(()) => {
+                    let _ = tx.send(Ev::FullEncoded(out));
+                }
+                Err(e) => {
+                    let _ = tx.send(Ev::FullErr(format!("{e:#}")));
+                }
+            }
+        });
+    }
+
+    /// 全片测量：对上一次压缩出的成品算全片 VMAF/PSNR（不解码重编）
+    fn start_full_measure(&mut self) {
+        let Some(cfg) = self.make_cfg() else {
+            self.log.push("先选择视频、可用编码器和模型".into());
+            return;
+        };
+        let Some(out) = self.full_out.clone() else {
+            self.log.push("还没有全片成品：先点「全片压缩」".into());
+            return;
+        };
+        if !out.is_file() {
+            self.log
+                .push(format!("成品文件已不存在：{}", out.display()));
+            return;
+        }
+        let skip = self.full_skip.max(1);
+        let hint = kbps_from_name(&out);
+        self.full_measuring = true;
+        self.full_report = None;
+        self.log.push(format!(
+            "开始全片测量：{}（每 {} 帧取 1 帧）",
+            out.display(),
+            skip
+        ));
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let logger = move |s: &str| {
+                let _ = log_tx.send(Ev::Log(s.to_string()));
+            };
+            match full_measure_only(&cfg, &out, hint, skip, &logger) {
                 Ok(report) => {
-                    let _ = tx.send(Ev::FullDone(Box::new(report)));
+                    let _ = tx.send(Ev::FullMeasured(Box::new(report)));
                 }
                 Err(e) => {
                     let _ = tx.send(Ev::FullErr(format!("{e:#}")));
@@ -395,6 +515,11 @@ impl App {
                     self.m_xpsnr = self.m_xpsnr && metrics.xpsnr;
                     self.m_psnr = self.m_psnr && metrics.psnr;
                     self.m_ssim = self.m_ssim && metrics.ssim;
+                    if self.target.needs_ssim() && !metrics.ssim {
+                        self.target = TargetMetric::Vmaf;
+                        self.log
+                            .push("该 ffmpeg 不带 ssim 滤镜，判定指标回落为 VMAF".into());
+                    }
                     if !has_vmaf {
                         self.log.push(
                             "警告：当前 ffmpeg 构建不含 libvmaf 滤镜，VMAF 模型不可用".into(),
@@ -449,14 +574,20 @@ impl App {
                         self.progress = 1.0;
                     }
                 }
-                Ev::FullDone(report) => {
-                    self.full_running = false;
+                Ev::FullEncoded(out) => {
+                    self.full_encoding = false;
+                    self.log.push(format!("全片压缩完成 -> {}", out.display()));
+                    self.full_out = Some(out);
+                }
+                Ev::FullMeasured(report) => {
+                    self.full_measuring = false;
                     self.log.push(report.summary());
                     self.full_report = Some(*report);
                 }
                 Ev::FullErr(e) => {
-                    self.full_running = false;
-                    self.log.push(format!("整片压缩失败: {e}"));
+                    self.full_encoding = false;
+                    self.full_measuring = false;
+                    self.log.push(format!("全片处理失败: {e}"));
                 }
                 Ev::Error(e) => {
                     self.log.push(format!("错误: {e}"));
@@ -471,7 +602,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
-        if self.detecting || self.running || self.full_running {
+        if self.detecting || self.running || self.full_encoding || self.full_measuring {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
@@ -605,13 +736,48 @@ impl eframe::App for App {
             });
 
             ui.horizontal(|ui| {
-                ui.label("目标 VMAF");
+                ui.label("判定指标");
+                let ssim_ok = self.metrics_avail.ssim;
+                ui.selectable_value(&mut self.target, TargetMetric::Vmaf, "VMAF")
+                    .on_hover_text("按 VMAF 达标线二分");
+                if ui
+                    .add_enabled(
+                        ssim_ok,
+                        egui::SelectableLabel::new(self.target == TargetMetric::Ssim, "SSIM"),
+                    )
+                    .on_disabled_hover_text("该 ffmpeg 不带 ssim 滤镜，只能用 VMAF 判定")
+                    .on_hover_text("按 SSIM×100 达标线二分（0.9600 记作 96）")
+                    .clicked()
+                {
+                    self.target = TargetMetric::Ssim;
+                }
+                if ui
+                    .add_enabled(
+                        ssim_ok,
+                        egui::SelectableLabel::new(self.target == TargetMetric::Both, "两者取低"),
+                    )
+                    .on_disabled_hover_text("该 ffmpeg 不带 ssim 滤镜，只能用 VMAF 判定")
+                    .on_hover_text("VMAF 与 SSIM×100 都算，取较低者与阈值比（两个都要达标）")
+                    .clicked()
+                {
+                    self.target = TargetMetric::Both;
+                }
+                ui.separator();
+                ui.label("目标阈值");
                 ui.add(
                     egui::DragValue::new(&mut self.threshold)
                         .range(50.0..=100.0)
                         .speed(0.1),
+                )
+                .on_hover_text(self.target.threshold_hint());
+                ui.label(
+                    egui::RichText::new(self.target.threshold_hint())
+                        .small()
+                        .weak(),
                 );
-                ui.separator();
+            });
+
+            ui.horizontal(|ui| {
                 ui.label("模型");
                 let current = self
                     .models
@@ -686,6 +852,13 @@ impl eframe::App for App {
                             .range(2.0..=60.0)
                             .speed(0.5),
                     );
+                    ui.label("片段抽样");
+                    ui.add(
+                        egui::DragValue::new(&mut self.clip_skip)
+                            .range(1..=50)
+                            .suffix(" 帧取 1"),
+                    )
+                    .on_hover_text("1 = 逐帧比较（默认）；调大更快，但跳帧会让 VMAF 偏高");
                     ui.label("采样起点(逗号分隔)");
                     ui.text_edit_singleline(&mut self.at_text);
                     ui.checkbox(&mut self.use_center, "追加视频正中片段");
@@ -790,6 +963,8 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 let can_start = !self.running
                     && !self.detecting
+                    && !self.full_encoding
+                    && !self.full_measuring
                     && self.video.is_some()
                     && !self.encoders.is_empty();
                 if ui
@@ -821,7 +996,6 @@ impl eframe::App for App {
 
             ui.separator();
             ui.label("结果");
-            let mut pending_full = false;
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .id_salt("results")
@@ -833,6 +1007,7 @@ impl eframe::App for App {
                             ui.strong("片段");
                             ui.strong("起点");
                             ui.strong("码率 kbps");
+                            ui.strong("实际 kbps");
                             ui.strong("VMAF");
                             ui.strong("PSNR");
                             ui.strong("SSIM");
@@ -843,6 +1018,11 @@ impl eframe::App for App {
                                 ui.label(&r.label);
                                 ui.label(autovmaftarget::fmt_time(r.start));
                                 ui.label(r.kbps.to_string());
+                                if r.actual_kbps > 0 {
+                                    ui.label(r.actual_kbps.to_string());
+                                } else {
+                                    ui.weak("—");
+                                }
                                 ui.label(format!("{:.3}", r.vmaf));
                                 match r.psnr {
                                     Some(x) => ui.label(format!("{x:.2}")),
@@ -872,56 +1052,116 @@ impl eframe::App for App {
                                     .color(egui::Color32::from_rgb(220, 150, 40)),
                             );
                         }
-
-                        ui.separator();
-                        ui.label("整片压缩（按建议码率压全片，再测全片 VMAF/PSNR）");
-                        let can_full = !self.running && !self.full_running && !self.rows.is_empty();
-                        let mut do_full = false;
-                        ui.horizontal(|ui| {
-                            ui.label("码率");
-                            ui.add(
-                                egui::DragValue::new(&mut self.full_kbps)
-                                    .range(0..=200000)
-                                    .suffix(" kbps"),
-                            );
-                            ui.label("抽样");
-                            ui.add(
-                                egui::DragValue::new(&mut self.full_skip)
-                                    .range(1..=60)
-                                    .suffix(" 帧取 1"),
-                            );
-                            if ui
-                                .add_enabled(can_full, egui::Button::new("整片压缩并测量"))
-                                .on_disabled_hover_text("先跑一次搜索出结果，且当前没有任务在跑")
-                                .clicked()
-                            {
-                                do_full = true;
-                            }
-                            if self.full_running {
-                                ui.spinner();
-                                ui.label("压缩 + 测量中…");
-                            }
-                        });
-                        if let Some(r) = &self.full_report {
-                            ui.horizontal(|ui| {
-                                ui.label(egui::RichText::new(r.summary()).small().strong());
-                                if ui.small_button("打开所在文件夹").clicked() {
-                                    reveal_in_explorer(&r.output);
-                                }
-                            });
-                            ui.label(
-                                egui::RichText::new(r.output.display().to_string())
-                                    .small()
-                                    .weak(),
-                            );
-                        }
-                        if do_full {
-                            pending_full = true;
-                        }
                     }
                 });
-            if pending_full {
-                self.start_full();
+
+            ui.separator();
+            ui.label(egui::RichText::new("全片处理").strong());
+            ui.label(
+                egui::RichText::new(
+                    "按下面的码率压整片，再对整片测 VMAF/PSNR（抽样测量，默认每 10 帧取 1 帧）",
+                )
+                .small()
+                .weak(),
+            );
+            let idle =
+                !self.detecting && !self.running && !self.full_encoding && !self.full_measuring;
+            let mut do_enc = false;
+            let mut do_meas = false;
+            ui.horizontal(|ui| {
+                ui.label("码率");
+                ui.add(
+                    egui::DragValue::new(&mut self.full_kbps)
+                        .range(0..=200000)
+                        .suffix(" kbps"),
+                );
+                ui.label("抽样");
+                ui.add(
+                    egui::DragValue::new(&mut self.full_skip)
+                        .range(1..=60)
+                        .suffix(" 帧取 1"),
+                );
+                let can_enc = idle && self.video.is_some() && self.full_kbps > 0;
+                if ui
+                    .add_enabled(can_enc, egui::Button::new("全片压缩"))
+                    .on_disabled_hover_text(
+                        "需要先选视频、跑一次搜索得到建议码率（或手填码率），且当前没有任务在跑",
+                    )
+                    .clicked()
+                {
+                    do_enc = true;
+                }
+                let has_out = self.full_out.as_ref().map(|p| p.is_file()).unwrap_or(false);
+                if ui
+                    .add_enabled(idle && has_out, egui::Button::new("全片测量"))
+                    .on_disabled_hover_text("先点「全片压缩」得到成品；成品被删掉后也要重压")
+                    .clicked()
+                {
+                    do_meas = true;
+                }
+                if self.full_encoding {
+                    ui.spinner();
+                    ui.label("压缩中…");
+                } else if self.full_measuring {
+                    ui.spinner();
+                    ui.label("测量中…");
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut self.full_keep, "输出压缩后全片")
+                    .on_hover_text(
+                        "勾选：成品留在输出目录；不勾：压到临时目录，测完随程序退出清理",
+                    );
+                if self.full_keep {
+                    let dir = self.full_out_dir.clone().or_else(|| {
+                        self.video
+                            .as_ref()
+                            .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    });
+                    if ui.button("选择文件夹…").clicked() {
+                        let mut dlg = rfd::FileDialog::new();
+                        if let Some(d) = &dir {
+                            dlg = dlg.set_directory(d);
+                        }
+                        if let Some(d) = dlg.pick_folder() {
+                            self.full_out_dir = Some(d);
+                        }
+                    }
+                    let text = dir
+                        .as_ref()
+                        .map(|d| d.display().to_string())
+                        .unwrap_or_else(|| "（先选择视频）".into());
+                    ui.label(egui::RichText::new(text).small().weak());
+                } else {
+                    ui.label(
+                        egui::RichText::new("临时文件，程序退出后自动清理")
+                            .small()
+                            .weak(),
+                    );
+                }
+            });
+            if let Some(p) = &self.full_out {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("成品").small());
+                    ui.label(egui::RichText::new(p.display().to_string()).small().weak());
+                    if ui.small_button("打开所在文件夹").clicked() {
+                        reveal_in_explorer(p);
+                    }
+                });
+            }
+            if let Some(r) = &self.full_report {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new(r.summary()).small().strong());
+                    if ui.small_button("打开所在文件夹").clicked() {
+                        reveal_in_explorer(&r.output);
+                    }
+                });
+            }
+            if do_enc {
+                self.start_full_encode();
+            }
+            if do_meas {
+                self.start_full_measure();
             }
 
             ui.separator();

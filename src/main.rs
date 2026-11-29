@@ -1,7 +1,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use autovmaftarget::{
-    DOC_NAMES, Row, SearchConfig, default_preset, encoder_doc, encoder_label, find_ffmpeg,
-    global_recommendation, run_search, version_line,
+    DOC_NAMES, Row, SearchConfig, TargetMetric, default_preset, encoder_doc, encoder_label,
+    find_ffmpeg, global_recommendation, run_search, version_line,
 };
 use clap::Parser;
 use std::fs::File;
@@ -44,9 +44,17 @@ struct Args {
     #[arg(long, default_value_t = 15.0)]
     clip: f64,
 
-    /// VMAF 阈值
+    /// 目标质量阈值（判定指标为 VMAF 时是 VMAF 分；SSIM 时按 SSIM×100 计）
     #[arg(long, default_value_t = 90.0)]
     threshold: f64,
+
+    /// 二分判定指标：vmaf / ssim / both（both = 两个都达标，按较低者比）
+    #[arg(long, default_value = "vmaf", value_parser = ["vmaf", "ssim", "both"])]
+    metric: String,
+
+    /// 片段测量抽样：每 N 帧取 1 帧（1 = 逐帧；调大更快，但跳帧会让 VMAF 偏高）
+    #[arg(long, default_value_t = 1)]
+    clip_skip: u32,
 
     /// VMAF 内置模型名
     #[arg(long, default_value = "vmaf_v1.0.16_3d0h")]
@@ -192,23 +200,29 @@ fn main() -> Result<()> {
     let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
     println!("FFmpeg : {}", version_line(&ffmpeg));
     println!("FFprobe: {}", ffprobe.display());
+    let target = TargetMetric::parse(&args.metric)
+        .ok_or_else(|| anyhow!("未知判定指标 {}，可选 vmaf / ssim / both", args.metric))?;
     let avail = autovmaftarget::detect_metrics(&ffmpeg);
+    let need_ssim = args.ssim || target.needs_ssim();
+    if target.needs_ssim() && !avail.ssim {
+        bail!("该 ffmpeg 不带 ssim 滤镜，无法按 SSIM 判定；改用 --metric vmaf 或换带 ssim 的构建");
+    }
     let metrics = autovmaftarget::MetricSet {
         xpsnr: !args.no_xpsnr && avail.xpsnr,
         psnr: !args.no_psnr && avail.psnr,
-        ssim: args.ssim && avail.ssim,
+        ssim: need_ssim && avail.ssim,
     };
     if !args.no_psnr && !avail.psnr {
         println!("注意   : 该 ffmpeg 的 libvmaf 不带 psnr 特征，PSNR 已跳过");
     }
     if args.ssim && !avail.ssim {
-        println!("注意   : 该 ffmpeg 的 libvmaf 不带 float_ssim 特征，SSIM 已跳过");
+        println!("注意   : 该 ffmpeg 不带 ssim 滤镜，SSIM 已跳过");
     }
     if !args.no_xpsnr && !avail.xpsnr {
         println!("注意   : 该 ffmpeg 不带 xpsnr 滤镜，XPSNR 已跳过");
     }
     println!(
-        "编码器 : {} | preset {} | 模型 {} | 目标 VMAF {} | {}",
+        "编码器 : {} | preset {} | 模型 {} | 判定 {} ≥ {}（片段每 {} 帧取 1） | {}",
         args.codec,
         if args.preset.trim().is_empty() {
             format!("{}（默认）", default_preset(&args.codec))
@@ -216,7 +230,9 @@ fn main() -> Result<()> {
             args.preset.clone()
         },
         args.model,
+        target.label(),
         args.threshold,
+        args.clip_skip,
         metrics.describe()
     );
 
@@ -237,6 +253,8 @@ fn main() -> Result<()> {
         max_iter: args.max_iter,
         parallel: args.parallel,
         metrics,
+        target,
+        clip_skip: args.clip_skip,
         cancel: None,
     };
 
@@ -285,8 +303,13 @@ fn main() -> Result<()> {
                 .join(" → ")
         );
         println!(
-            "上限 {} / 下限 {} kbps | 目标 VMAF {} | 模型 {}",
-            rates.cap, rates.floor, cfg.threshold, cfg.model
+            "上限 {} / 下限 {} kbps | 判定 {} ≥ {}（片段每 {} 帧取 1） | 模型 {}",
+            rates.cap,
+            rates.floor,
+            cfg.target.label(),
+            cfg.threshold,
+            cfg.clip_skip,
+            cfg.model
         );
         println!("\n--dry-run：以上只是计划，未执行任何编码。");
         return Ok(());
@@ -319,9 +342,10 @@ fn main() -> Result<()> {
             extra.push_str(&format!(", SSIM {s:.4}"));
         }
         println!(
-            "  {:>12}: {} kbps (VMAF {:.3}{extra}, {})",
+            "  {:>12}: 目标 {} kbps / 实际 {} kbps (VMAF {:.3}{extra}, {})",
             r.label,
             r.kbps,
+            r.actual_kbps,
             r.vmaf,
             if r.pass { "达标" } else { "未达标" }
         );
