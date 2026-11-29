@@ -35,13 +35,13 @@ jobs:
         working-directory: android
         run: cargo check --target aarch64-linux-android
 
-      - name: Build APK
+      - name: Build APK (debug signed)
         working-directory: android
-        run: cargo apk build --release --target aarch64-linux-android
+        run: cargo apk build --target aarch64-linux-android
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: AutoVmafTarget-android-arm64
-          path: android/target/release/apk/*.apk
+          path: android/target/debug/apk/*.apk
           if-no-files-found: error
