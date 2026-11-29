@@ -328,6 +328,81 @@ pub fn encoder_kind_of(name: &str) -> EncoderKind {
     }
 }
 
+/// 各编码器的默认 preset（空字符串表示该封装器不吃 preset，走自身默认）。
+pub fn default_preset(codec: &str) -> &'static str {
+    match codec {
+        c if c.ends_with("nvenc") => "p6",
+        c if c.ends_with("qsv") => "medium",
+        c if c.ends_with("amf") => "quality",
+        "libx264" | "libx265" => "medium",
+        "libsvtav1" => "6",
+        "libaom-av1" => "6",
+        "librav1e" => "6",
+        "libvpx-vp9" => "2",
+        "libvvenc" => "medium",
+        _ => "",
+    }
+}
+
+/// 该编码器可选的 preset 取值；返回空切片表示不支持（GUI 退化成文本框）。
+pub fn preset_choices(codec: &str) -> &'static [&'static str] {
+    match codec {
+        c if c.ends_with("nvenc") => &["p1", "p2", "p3", "p4", "p5", "p6", "p7"],
+        c if c.ends_with("qsv") => &[
+            "veryfast", "faster", "fast", "medium", "slow", "slower", "veryslow",
+        ],
+        c if c.ends_with("amf") => &["speed", "balanced", "quality"],
+        "libx264" | "libx265" => &[
+            "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower",
+            "veryslow",
+        ],
+        "libsvtav1" => &["0", "2", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"],
+        "libaom-av1" => &["0", "1", "2", "3", "4", "5", "6", "7", "8"],
+        "librav1e" => &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
+        "libvpx-vp9" => &["0", "1", "2", "3", "4", "5", "6", "7", "8"],
+        "libvvenc" => &["faster", "fast", "medium", "slow", "slower"],
+        _ => &[],
+    }
+}
+
+/// 按编码器生成 preset/tune 参数。不同封装器的选项名不一样，不能一律用 `-preset`：
+/// NVENC/QSV 用 `-preset`，AMF 用 `-quality`，libaom 用 `-cpu-used`，rav1e 用 `-speed`。
+pub fn tuning_args(codec: &str, preset: &str, tune: &str) -> Vec<String> {
+    let p = if preset.trim().is_empty() {
+        default_preset(codec)
+    } else {
+        preset.trim()
+    };
+    if p.is_empty() {
+        return Vec::new();
+    }
+    let mut v: Vec<String> = Vec::new();
+    if codec.ends_with("nvenc") {
+        let t = if tune.trim().is_empty() { "hq" } else { tune.trim() };
+        v.extend(["-preset".to_string(), p.to_string()]);
+        v.extend(["-tune".to_string(), t.to_string()]);
+        v.extend(["-rc".to_string(), "vbr".to_string()]);
+    } else if codec.ends_with("qsv") {
+        v.extend(["-preset".to_string(), p.to_string()]);
+    } else if codec.ends_with("amf") {
+        v.extend(["-quality".to_string(), p.to_string()]);
+    } else if codec == "libaom-av1" {
+        v.extend(["-cpu-used".to_string(), p.to_string()]);
+    } else if codec == "librav1e" {
+        v.extend(["-speed".to_string(), p.to_string()]);
+    } else if codec == "libvpx-vp9" {
+        v.extend([
+            "-deadline".to_string(),
+            "good".to_string(),
+            "-cpu-used".to_string(),
+            p.to_string(),
+        ]);
+    } else if !preset_choices(codec).is_empty() {
+        v.extend(["-preset".to_string(), p.to_string()]);
+    }
+    v
+}
+
 fn run_cmd(cmd: &mut Command) -> Result<Output> {
     let out = cmd
         .output()
@@ -544,7 +619,20 @@ pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
         });
         infos.extend(batch);
     }
+    sort_encoders(&mut infos);
     infos
+}
+
+/// 可用的排前面；同组内硬件优先，再按名称；不支持/不可用的沉到列表末尾。
+pub fn sort_encoders(infos: &mut [EncoderInfo]) {
+    infos.sort_by(|a, b| {
+        b.usable
+            .cmp(&a.usable)
+            .then_with(|| {
+                (a.kind == EncoderKind::Software).cmp(&(b.kind == EncoderKind::Software))
+            })
+            .then_with(|| a.label.cmp(&b.label))
+    });
 }
 
 pub fn detect_models(ffmpeg: &Path) -> Vec<ModelInfo> {
@@ -635,40 +723,49 @@ pub fn make_ref_clip(cfg: &SearchConfig, start: f64, out: &Path) -> Result<()> {
 }
 
 pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -> Result<()> {
-    let mut cmd = Command::new(&cfg.ffmpeg);
-    cmd.arg("-hide_banner")
-        .arg("-nostdin")
-        .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
-        .arg(ref_clip)
-        .arg("-an")
-        .arg("-sn")
-        .arg("-dn")
-        .arg("-c:v")
-        .arg(&cfg.codec);
-    if cfg.codec.ends_with("nvenc") {
-        cmd.arg("-preset")
-            .arg(&cfg.preset)
-            .arg("-tune")
-            .arg(&cfg.tune)
-            .arg("-rc")
-            .arg("vbr");
+    let tuning = tuning_args(&cfg.codec, &cfg.preset, &cfg.tune);
+    let build = |extra: &[String]| {
+        let mut cmd = Command::new(&cfg.ffmpeg);
+        cmd.arg("-hide_banner")
+            .arg("-nostdin")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-i")
+            .arg(ref_clip)
+            .arg("-an")
+            .arg("-sn")
+            .arg("-dn")
+            .arg("-c:v")
+            .arg(&cfg.codec);
+        cmd.args(extra);
+        cmd.arg("-b:v")
+            .arg(format!("{kbps}k"))
+            .arg("-maxrate")
+            .arg(format!("{}k", kbps * 3 / 2))
+            .arg("-bufsize")
+            .arg(format!("{}k", kbps * 2))
+            .arg("-pix_fmt")
+            .arg("yuv420p")
+            .arg("-fps_mode")
+            .arg("passthrough")
+            .arg("-y")
+            .arg(out);
+        cmd
+    };
+
+    let mut cmd = build(&tuning);
+    match run_cmd(&mut cmd) {
+        Ok(_) => Ok(()),
+        // 某些 ffmpeg 构建 / 封装器不认这组 preset 参数，去掉后重试一次
+        Err(first) if !tuning.is_empty() => {
+            let mut retry = build(&[]);
+            match run_cmd(&mut retry) {
+                Ok(_) => Ok(()),
+                Err(_) => Err(first),
+            }
+        }
+        Err(e) => Err(e),
     }
-    cmd.arg("-b:v")
-        .arg(format!("{kbps}k"))
-        .arg("-maxrate")
-        .arg(format!("{}k", kbps * 3 / 2))
-        .arg("-bufsize")
-        .arg(format!("{}k", kbps * 2))
-        .arg("-pix_fmt")
-        .arg("yuv420p")
-        .arg("-fps_mode")
-        .arg("passthrough")
-        .arg("-y")
-        .arg(out);
-    run_cmd(&mut cmd)?;
-    Ok(())
 }
 
 pub fn measure_vmaf(
@@ -1085,5 +1182,56 @@ mod tests {
         assert!(is_hw_encoder("hevc_qsv"));
         assert!(!is_hw_encoder("libx264"));
         assert!(!is_hw_encoder("libsvtav1"));
+    }
+
+    #[test]
+    fn test_sort_encoders_usable_first() {
+        let mk = |name: &str, label: &str, kind: EncoderKind, usable: bool| EncoderInfo {
+            name: name.to_string(),
+            label: label.to_string(),
+            kind,
+            usable,
+            note: String::new(),
+        };
+        let mut v = vec![
+            mk("av1_qsv", "AV1 · Intel QSV", EncoderKind::Hardware, false),
+            mk("libx264", "H.264 · x264 (CPU)", EncoderKind::Software, true),
+            mk("av1_nvenc", "AV1 · NVENC", EncoderKind::Hardware, true),
+            mk("h264_amf", "H.264 · AMD AMF", EncoderKind::Hardware, false),
+        ];
+        sort_encoders(&mut v);
+        let order: Vec<&str> = v.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            order,
+            vec!["av1_nvenc", "libx264", "av1_qsv", "h264_amf"],
+            "可用的在前，硬件优先，不可用的沉底"
+        );
+    }
+
+    #[test]
+    fn test_per_encoder_presets() {
+        assert_eq!(default_preset("av1_nvenc"), "p6");
+        assert_eq!(default_preset("libx264"), "medium");
+        assert_eq!(default_preset("libsvtav1"), "6");
+        assert_eq!(default_preset("h264_vaapi"), "");
+        assert!(preset_choices("av1_nvenc").contains(&"p6"));
+        assert!(preset_choices("libaom-av1").contains(&"8"));
+        assert!(preset_choices("h264_vaapi").is_empty());
+    }
+
+    #[test]
+    fn test_tuning_args_per_encoder() {        assert_eq!(
+            tuning_args("av1_nvenc", "", "hq").join(" "),
+            "-preset p6 -tune hq -rc vbr"
+        );
+        assert_eq!(tuning_args("libaom-av1", "", "").join(" "), "-cpu-used 6");
+        assert_eq!(tuning_args("av1_amf", "", "").join(" "), "-quality quality");
+        assert_eq!(tuning_args("libx264", "slow", "hq").join(" "), "-preset slow");
+        assert_eq!(tuning_args("libsvtav1", "9", "").join(" "), "-preset 9");
+        assert_eq!(
+            tuning_args("libvpx-vp9", "", "").join(" "),
+            "-deadline good -cpu-used 2"
+        );
+        assert!(tuning_args("h264_vaapi", "", "").is_empty());
     }
 }

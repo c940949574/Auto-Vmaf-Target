@@ -1,6 +1,7 @@
 use autovmaftarget::{
-    detect_encoders, detect_models, find_ffmpeg, global_recommendation, has_libvmaf, probe_video,
-    recommend_model, run_search, version_line, EncoderInfo, Meta, ModelInfo, Row, SearchConfig,
+    default_preset, detect_encoders, detect_models, find_ffmpeg, global_recommendation,
+    has_libvmaf, preset_choices, probe_video, recommend_model, run_search, version_line,
+    EncoderInfo, Meta, ModelInfo, Row, SearchConfig,
 };
 use eframe::egui;
 use std::fs::File;
@@ -149,7 +150,7 @@ impl App {
             clip: 15.0,
             at_text: "00:05:15".to_string(),
             use_center: true,
-            preset: "p6".to_string(),
+            preset: String::new(),
             tune: "hq".to_string(),
             max_iter: 7,
             parallel: 0,
@@ -329,6 +330,10 @@ impl App {
                         .position(|e| e.usable && e.name == "av1_nvenc")
                         .or_else(|| self.encoders.iter().position(|e| e.usable))
                         .unwrap_or(0);
+                    // preset 跟随编码器切换，避免把 NVENC 的 p6 塞给 libx264
+                    if let Some(e) = self.encoders.get(self.enc_idx) {
+                        self.preset = default_preset(&e.name).to_string();
+                    }
                     self.model_idx = self
                         .models
                         .iter()
@@ -449,6 +454,12 @@ impl eframe::App for App {
                 );
                 if let Some(i) = new_idx {
                     self.enc_idx = i;
+                    if let Some(e) = self.encoders.get(i) {
+                        let d = default_preset(&e.name);
+                        self.preset = d.to_string();
+                        self.log
+                            .push(format!("编码器切换为 {}，preset 重置为 {}", e.name, if d.is_empty() { "（该编码器无 preset）" } else { d }));
+                    }
                 }
             });
 
@@ -525,10 +536,45 @@ impl eframe::App for App {
                     ui.checkbox(&mut self.use_center, "追加视频正中片段");
                 });
                 ui.horizontal(|ui| {
+                    let codec = self
+                        .encoders
+                        .get(self.enc_idx)
+                        .map(|e| e.name.clone())
+                        .unwrap_or_default();
+                    let choices = preset_choices(&codec);
                     ui.label("preset");
-                    ui.text_edit_singleline(&mut self.preset);
-                    ui.label("tune");
-                    ui.text_edit_singleline(&mut self.tune);
+                    if choices.is_empty() {
+                        ui.text_edit_singleline(&mut self.preset);
+                        ui.label("(该编码器无预设参数)");
+                    } else {
+                        if self.preset.is_empty() {
+                            self.preset = default_preset(&codec).to_string();
+                        }
+                        let cur = self.preset.clone();
+                        egui::ComboBox::from_id_salt("preset")
+                            .selected_text(cur.clone())
+                            .show_ui(ui, |ui| {
+                                for c in choices {
+                                    if ui
+                                        .add(egui::SelectableLabel::new(self.preset == *c, *c))
+                                        .clicked()
+                                    {
+                                        self.preset = c.to_string();
+                                    }
+                                }
+                            });
+                        if ui
+                            .button("默认")
+                            .on_hover_text("恢复该编码器的默认 preset")
+                            .clicked()
+                        {
+                            self.preset = default_preset(&codec).to_string();
+                        }
+                    }
+                    if codec.ends_with("nvenc") {
+                        ui.label("tune");
+                        ui.text_edit_singleline(&mut self.tune);
+                    }
                     ui.label("二分次数");
                     ui.add(egui::DragValue::new(&mut self.max_iter).range(1..=12));
                 });

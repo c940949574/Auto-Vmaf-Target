@@ -55,7 +55,7 @@ cargo build --release
 双击 `AutoVmafTargetGui.exe`：
 
 1. 选择视频
-2. 选编码器（不可用的置灰，并标注原因）
+2. 选编码器（可用的排在最前，硬件优先；不支持的置灰并沉到列表末尾）
 3. 填目标 VMAF
 4. 选 VMAF 模型，或点「按视频推荐」
 5. 开始搜索，结果可导出 CSV
@@ -76,7 +76,8 @@ AutoVmafTarget.exe -i "D:\video.mp4"
 | `--at` | `00:05:15` | 采样起点，可重复 |
 | `--no-center` | 关 | 不追加视频正中片段 |
 | `--clip` | `15` | 片段长度（秒） |
-| `--preset` / `--tune` | `p6` / `hq` | 仅对 NVENC 生效 |
+| `--preset` | 按编码器（见下节） | 编码器预设，留空即用该编码器默认 |
+| `--tune` | `hq` | 仅 NVENC 生效 |
 | `--bitrate-min` / `--bitrate-max` | 自动 | 码率范围（kbps） |
 | `--max-iter` | `7` | 二分次数 |
 | `--parallel` | `0` | 并行度，仅 CPU 软件编码器生效；`0` = 自动 |
@@ -87,6 +88,25 @@ AutoVmafTarget.exe -i "D:\video.mp4"
 
 - 时长不足 `05:15 + clip` 时，该段自动跳过并提示
 - 片段长度超过视频时长一半时，自动缩短
+
+### 编码器预设
+
+不同封装器的选项名不一样，不能一律传 `-preset`。切换编码器时 GUI 会自动把 preset 重置为该编码器的默认值。
+
+| 编码器 | 默认 preset | 实际参数 |
+|---|---|---|
+| `*_nvenc` | `p6` | `-preset <p1..p7> -tune hq -rc vbr` |
+| `*_qsv` | `medium` | `-preset <veryfast..veryslow>` |
+| `*_amf` | `quality` | `-quality <speed\|balanced\|quality>` |
+| `libx264` / `libx265` | `medium` | `-preset <ultrafast..veryslow>` |
+| `libsvtav1` | `6` | `-preset <0..13>` |
+| `libaom-av1` | `6` | `-cpu-used <0..8>` |
+| `librav1e` | `6` | `-speed <0..10>` |
+| `libvpx-vp9` | `2` | `-deadline good -cpu-used <0..8>` |
+| `libvvenc` | `medium` | `-preset <faster..slower>` |
+| `*_vaapi` / `*_mf` / `*_vulkan` / `*_d3d12va` | 无 | 不传预设，走编码器自身默认 |
+
+若某构建不认这组预设参数，编码失败后会自动去掉预设重试一次，不会让整轮搜索直接失败。
 
 ## 并行与停止
 

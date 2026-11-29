@@ -1,6 +1,6 @@
 use anyhow::{bail, Context, Result};
 use autovmaftarget::{
-    find_ffmpeg, global_recommendation, run_search, version_line, Row, SearchConfig,
+    default_preset, find_ffmpeg, global_recommendation, run_search, version_line, Row, SearchConfig,
 };
 use clap::Parser;
 use std::fs::File;
@@ -43,8 +43,8 @@ struct Args {
     #[arg(long, default_value = "vmaf_v1.0.16_3d0h")]
     model: String,
 
-    /// 编码 preset（仅 NVENC 生效）
-    #[arg(long, default_value = "p6")]
+    /// 编码 preset（留空 = 按编码器取默认：NVENC p6 / x264 medium / SVT-AV1 6 …）
+    #[arg(long, default_value = "")]
     preset: String,
 
     /// 编码 tune（仅 NVENC 生效）
@@ -102,8 +102,15 @@ fn main() -> Result<()> {
     println!("FFmpeg : {}", version_line(&ffmpeg));
     println!("FFprobe: {}", ffprobe.display());
     println!(
-        "编码器 : {} | 模型 {} | 目标 VMAF {}",
-        args.codec, args.model, args.threshold
+        "编码器 : {} | preset {} | 模型 {} | 目标 VMAF {}",
+        args.codec,
+        if args.preset.trim().is_empty() {
+            format!("{}（默认）", default_preset(&args.codec))
+        } else {
+            args.preset.clone()
+        },
+        args.model,
+        args.threshold
     );
 
     let cfg = SearchConfig {
