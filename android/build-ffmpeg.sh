@@ -101,9 +101,10 @@ fi
 cmake --install svt-build
 
 # ---------- FFmpeg ----------
-fetch "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg.tar.xz
-[ -d ffmpeg-7.1.1 ] || tar xJf ffmpeg.tar.xz
-cd ffmpeg-7.1.1
+# FFmpeg 7.1 的检测用到 C23 的 stdbit.h，NDK clang 不带；用 7.0.2
+fetch "https://ffmpeg.org/releases/ffmpeg-7.0.2.tar.xz" ffmpeg.tar.xz
+[ -d ffmpeg-7.0.2 ] || tar xJf ffmpeg.tar.xz
+cd ffmpeg-7.0.2
 echo "=== pkg-config 自检 ==="
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion SvtAv1Enc 2>&1 || true
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --libs SvtAv1Enc 2>&1 || true

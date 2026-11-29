@@ -9,6 +9,7 @@ dist/
 /android/vmaf-3.2.1
 /android/vmaf-build
 /android/libsvm-331
+/android/ffmpeg-7.0.2
 /android/ffmpeg-7.1.1
 /android/prefix
 /android/*.tar.gz
