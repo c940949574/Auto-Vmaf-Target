@@ -60,7 +60,7 @@ struct Args {
     #[arg(long)]
     bitrate_min: Option<u32>,
 
-    /// 码率搜索上限 kbps
+    /// 码率搜索上限 kbps（不给则取原片码率的 75%）
     #[arg(long)]
     bitrate_max: Option<u32>,
 
@@ -86,6 +86,25 @@ fn stamp() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+fn video_line(m: &autovmaftarget::Meta) -> String {
+    let mut s = format!(
+        "{}x{} | {:.3}fps | {}",
+        m.width,
+        m.height,
+        m.fps,
+        autovmaftarget::fmt_time(m.duration)
+    );
+    match m.bitrate_kbps {
+        Some(b) => s.push_str(&format!(
+            " | 原片 {:.1} Mbps（自动上限 {} kbps）",
+            b as f64 / 1000.0,
+            autovmaftarget::auto_cap_kbps(m)
+        )),
+        None => s.push_str(" | 原片码率未知，上限退回阶梯最高档"),
+    }
+    s
 }
 
 fn print_docs(which: &str) -> Result<()> {
@@ -173,13 +192,7 @@ fn main() -> Result<()> {
 
     if args.dry_run {
         let meta = autovmaftarget::probe_video(&cfg.ffprobe, &cfg.input)?;
-        println!(
-            "视频   : {}x{} | {:.3}fps | {}",
-            meta.width,
-            meta.height,
-            meta.fps,
-            autovmaftarget::fmt_time(meta.duration)
-        );
+        println!("视频   : {}", video_line(&meta));
         return Ok(());
     }
 
@@ -188,13 +201,7 @@ fn main() -> Result<()> {
     if outcome.cancelled {
         println!("已停止，保留 {} 段已完成结果", rows.len());
     }
-    println!(
-        "\n视频   : {}x{} | {:.3}fps | {}",
-        meta.width,
-        meta.height,
-        meta.fps,
-        autovmaftarget::fmt_time(meta.duration)
-    );
+    println!("\n视频   : {}", video_line(&meta));
 
     let out = args
         .out

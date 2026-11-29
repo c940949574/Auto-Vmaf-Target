@@ -419,13 +419,22 @@ impl eframe::App for App {
                 );
             });
             if let Some(m) = &self.meta {
-                ui.label(format!(
+                let mut line = format!(
                     "{}x{} · {:.2}fps · {}",
                     m.width,
                     m.height,
                     m.fps,
                     autovmaftarget::fmt_time(m.duration)
-                ));
+                );
+                match m.bitrate_kbps {
+                    Some(b) => line.push_str(&format!(
+                        " · 原片 {:.1} Mbps → 自动上限 {} kbps",
+                        b as f64 / 1000.0,
+                        autovmaftarget::auto_cap_kbps(m)
+                    )),
+                    None => line.push_str(" · 原片码率未知，上限退回阶梯最高档"),
+                }
+                ui.label(line);
             }
 
             ui.separator();
@@ -643,7 +652,11 @@ impl eframe::App for App {
                     ui.add(egui::DragValue::new(&mut self.bitrate_min).range(0..=200000));
                     ui.label("上限 kbps");
                     ui.add(egui::DragValue::new(&mut self.bitrate_max).range(0..=200000));
-                    ui.label("(0 = 自动)");
+                    let hint = match &self.meta {
+                        Some(m) => format!("0 = 自动（原片 75% ≈ {} kbps）", autovmaftarget::auto_cap_kbps(m)),
+                        None => "0 = 自动（原片码率的 75%）".to_string(),
+                    };
+                    ui.label(hint);
                 });
             });
 

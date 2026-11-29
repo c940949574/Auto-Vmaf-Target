@@ -42,6 +42,8 @@ pub struct Meta {
     pub width: u32,
     pub height: u32,
     pub fps: f64,
+    /// 原片视频码率（kbps）。ffprobe 报不出时为 None，自动上限会退回分辨率阶梯最高档。
+    pub bitrate_kbps: Option<u32>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,11 +186,16 @@ struct ProbeStream {
     avg_frame_rate: String,
     #[serde(default)]
     r_frame_rate: String,
+    #[serde(default)]
+    bit_rate: Option<String>,
 }
 
 #[derive(Deserialize)]
 struct ProbeFormat {
+    #[serde(default)]
     duration: String,
+    #[serde(default)]
+    bit_rate: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -257,6 +264,15 @@ pub fn coarse_rates(width: u32, height: u32) -> Vec<u32> {
         vec![500, 1000, 2000, 4000, 8000, 16000]
     } else {
         vec![300, 600, 1200, 2400, 4800, 9600]
+    }
+}
+
+/// 自动码率上限：原片码率的 75%。压缩测试里超过原片码率没有意义。
+/// 探测不到原片码率时退回分辨率阶梯的最高档，保持旧行为。
+pub fn auto_cap_kbps(meta: &Meta) -> u32 {
+    match meta.bitrate_kbps {
+        Some(b) => ((b as u64 * 75) / 100).max(100) as u32,
+        None => *coarse_rates(meta.width, meta.height).last().unwrap_or(&9600),
     }
 }
 
@@ -507,7 +523,7 @@ pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
                 "-select_streams",
                 "v:0",
                 "-show_entries",
-                "stream=width,height,r_frame_rate,avg_frame_rate:format=duration",
+                "stream=width,height,r_frame_rate,avg_frame_rate,bit_rate:format=duration,bit_rate",
                 "-of",
                 "json",
             ])
@@ -529,11 +545,28 @@ pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
     if duration <= 0.0 {
         bail!("视频时长无效");
     }
+
+    // 原片码率：容器 → 视频流 → 文件大小÷时长，逐级回退
+    let parsed = |s: &Option<String>| {
+        s.as_deref()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|v| *v > 0)
+    };
+    let from_size = fs::metadata(src)
+        .ok()
+        .map(|m| (m.len() as f64 * 8.0 / duration) as u64)
+        .filter(|v| *v > 0);
+    let bitrate_kbps = parsed(&data.format.bit_rate)
+        .or_else(|| parsed(&st.bit_rate))
+        .or(from_size)
+        .map(|bps| (bps / 1000).max(1) as u32);
+
     Ok(Meta {
         duration,
         width: st.width,
         height: st.height,
         fps,
+        bitrate_kbps,
     })
 }
 
@@ -912,23 +945,29 @@ fn search_one(
     work: &Path,
     log: &dyn Fn(&str),
 ) -> Result<(u32, f64, Vec<(u32, f64)>)> {
-    let mut rates = coarse_rates(meta.width, meta.height);
-    if let Some(min) = cfg.bitrate_min {
-        rates = if rates.iter().any(|&r| r >= min) {
-            rates.into_iter().filter(|&r| r >= min).collect()
-        } else {
-            vec![min]
-        };
+    // 上限：显式指定优先；否则取原片码率的 75%（压缩测试不需要超过原片）
+    let cap = cfg.bitrate_max.unwrap_or_else(|| auto_cap_kbps(meta));
+    let min = cfg.bitrate_min.unwrap_or(0);
+    if min > cap {
+        bail!(
+            "码率下限 {min} kbps 高于上限 {cap} kbps\
+             （上限默认取原片码率的 75%，可用 --bitrate-max 覆盖）"
+        );
     }
-    if let Some(max) = cfg.bitrate_max {
-        rates = if rates.iter().any(|&r| r <= max) {
-            rates.into_iter().filter(|&r| r <= max).collect()
-        } else {
-            vec![max]
-        };
+
+    let mut rates: Vec<u32> = coarse_rates(meta.width, meta.height)
+        .into_iter()
+        .filter(|&r| r <= cap)
+        .filter(|&r| r >= min)
+        .collect();
+    // 阶梯最高点够不到上限时补一个上限点，避免搜索区间被截短
+    if rates.last() != Some(&cap) {
+        rates.push(cap);
     }
+    rates.sort_unstable();
+    rates.dedup();
     if rates.is_empty() {
-        bail!("码率范围为空");
+        rates.push(cap);
     }
 
     let mut cache: HashMap<u32, f64> = HashMap::new();
@@ -1046,6 +1085,20 @@ where
         bail!("输入文件不存在: {}", cfg.input.display());
     }
     let meta = probe_video(&cfg.ffprobe, &cfg.input)?;
+    match (meta.bitrate_kbps, cfg.bitrate_max) {
+        (Some(src_br), None) => log(&format!(
+            "原片码率约 {src_br} kbps，自动上限取其 75% = {} kbps（--bitrate-max 可覆盖）",
+            auto_cap_kbps(&meta)
+        )),
+        (None, None) => log(&format!(
+            "未能探测原片码率，自动上限退回分辨率阶梯最高档 {} kbps",
+            auto_cap_kbps(&meta)
+        )),
+        (Some(src_br), Some(cap)) => {
+            log(&format!("原片码率约 {src_br} kbps，手动上限 {cap} kbps"))
+        }
+        (None, Some(cap)) => log(&format!("未能探测原片码率，手动上限 {cap} kbps")),
+    }
 
     let mut cfg = cfg.clone();
     if meta.duration < cfg.clip + 1.0 {
@@ -1170,6 +1223,23 @@ mod tests {
     fn test_coarse_rates() {
         assert_eq!(coarse_rates(1920, 1080)[0], 800);
         assert_eq!(coarse_rates(3840, 2160)[0], 2000);
+    }
+
+    #[test]
+    fn test_auto_cap_is_75_percent_of_source() {
+        let mk = |br: Option<u32>| Meta {
+            duration: 60.0,
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            bitrate_kbps: br,
+        };
+        assert_eq!(auto_cap_kbps(&mk(Some(8000))), 6000);
+        assert_eq!(auto_cap_kbps(&mk(Some(10000))), 7500);
+        // 极小码率有 100 kbps 下限保护
+        assert_eq!(auto_cap_kbps(&mk(Some(10))), 100);
+        // 探测不到原片码率时退回分辨率阶梯最高档
+        assert_eq!(auto_cap_kbps(&mk(None)), 24000);
     }
 
     #[test]
