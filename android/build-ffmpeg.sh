@@ -30,12 +30,10 @@ fetch() {
 }
 
 # ---------- libsvm（libvmaf 依赖） ----------
-fetch "https://github.com/cjlin1/libsvm/archive/refs/tags/v3.31.tar.gz" libsvm.tar.gz
-[ -d libsvm-3.31 ] || tar xzf libsvm.tar.gz
-make -C libsvm-3.31 lib LIBSVM_LIB="$PREFIX/lib/libsvm.a" CC="$CC" AR="$AR" 2>/dev/null || {
-  "$CC" -O2 -fPIC -c libsvm-3.31/svm.cpp -o libsvm-3.31/svm.o
-  "$AR" rcs "$PREFIX/lib/libsvm.a" libsvm-3.31/svm.o
-}
+fetch "https://github.com/cjlin1/libsvm/archive/refs/tags/v331.tar.gz" libsvm.tar.gz
+[ -d libsvm-331 ] || tar xzf libsvm.tar.gz
+"$CXX" -O2 -fPIC -c libsvm-331/svm.cpp -o libsvm-331/svm.o
+"$AR" rcs "$PREFIX/lib/libsvm.a" libsvm-331/svm.o
 
 # ---------- libvmaf 3.2.1 ----------
 fetch "https://github.com/Netflix/vmaf/archive/refs/tags/v3.2.1.tar.gz" vmaf.tar.gz
