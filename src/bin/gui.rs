@@ -1,5 +1,5 @@
 use autovmaftarget::{
-    detect_encoders, detect_models, find_ffmpeg, global_recommendation, probe_video,
+    detect_encoders, detect_models, find_ffmpeg, global_recommendation, has_libvmaf, probe_video,
     recommend_model, run_search, version_line, EncoderInfo, Meta, ModelInfo, Row, SearchConfig,
 };
 use eframe::egui;
@@ -13,6 +13,7 @@ enum Ev {
         ffmpeg_path: PathBuf,
         ffprobe_path: PathBuf,
         ffmpeg_ver: String,
+        has_vmaf: bool,
         encoders: Vec<EncoderInfo>,
         models: Vec<ModelInfo>,
     },
@@ -26,6 +27,7 @@ struct App {
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     ffmpeg_ver: String,
+    ffmpeg_has_vmaf: bool,
     encoders: Vec<EncoderInfo>,
     models: Vec<ModelInfo>,
     detecting: bool,
@@ -50,14 +52,37 @@ struct App {
     tx: Sender<Ev>,
 }
 
+fn font_candidates() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = Vec::new();
+    if let Ok(windir) = std::env::var("WINDIR") {
+        let dir = PathBuf::from(windir).join("Fonts");
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            let mut misans: Vec<PathBuf> = rd
+                .filter_map(|e| e.ok())
+                .map(|e| e.path())
+                .filter(|p| {
+                    p.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.to_ascii_lowercase().starts_with("misans"))
+                        .unwrap_or(false)
+                })
+                .collect();
+            misans.sort();
+            v.extend(misans);
+        }
+        v.push(dir.join("msyh.ttc"));
+        v.push(dir.join("simhei.ttf"));
+        v.push(dir.join("simsun.ttc"));
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        v.push(PathBuf::from(local).join("Microsoft/Windows/Fonts/MiSans VF.ttf"));
+    }
+    v
+}
+
 fn setup_fonts(ctx: &egui::Context) {
-    let paths = [
-        r"C:\Users\94094\AppData\Local\Microsoft\Windows\Fonts\MiSans VF.ttf",
-        r"C:\Windows\Fonts\msyh.ttc",
-        r"C:\Windows\Fonts\simhei.ttf",
-    ];
-    for p in paths {
-        if let Ok(bytes) = std::fs::read(p) {
+    for p in font_candidates() {
+        if let Ok(bytes) = std::fs::read(&p) {
             let mut fonts = egui::FontDefinitions::default();
             fonts.font_data.insert(
                 "cjk".to_owned(),
@@ -83,12 +108,14 @@ impl App {
         std::thread::spawn(move || match find_ffmpeg(None) {
             Ok((ff, fp)) => {
                 let ver = version_line(&ff);
+                let has_vmaf = has_libvmaf(&ff);
                 let encoders = detect_encoders(&ff);
                 let models = detect_models(&ff);
                 let _ = tx2.send(Ev::Detected {
                     ffmpeg_path: ff,
                     ffprobe_path: fp,
                     ffmpeg_ver: ver,
+                    has_vmaf,
                     encoders,
                     models,
                 });
@@ -102,6 +129,7 @@ impl App {
             ffmpeg_path: PathBuf::new(),
             ffprobe_path: PathBuf::new(),
             ffmpeg_ver: String::new(),
+            ffmpeg_has_vmaf: true,
             encoders: Vec::new(),
             models: Vec::new(),
             detecting: true,
@@ -257,12 +285,18 @@ impl App {
                     ffmpeg_path,
                     ffprobe_path,
                     ffmpeg_ver,
+                    has_vmaf,
                     encoders,
                     models,
                 } => {
                     self.ffmpeg_path = ffmpeg_path;
                     self.ffprobe_path = ffprobe_path;
                     self.ffmpeg_ver = ffmpeg_ver;
+                    self.ffmpeg_has_vmaf = has_vmaf;
+                    if !has_vmaf {
+                        self.log
+                            .push("警告：当前 ffmpeg 构建不含 libvmaf 滤镜，VMAF 模型不可用".into());
+                    }
                     let usable_enc = encoders.iter().filter(|e| e.usable).count();
                     let usable_model = models.iter().filter(|m| m.usable).count();
                     self.encoders = encoders;
@@ -318,6 +352,9 @@ impl eframe::App for App {
                     ui.label("正在检测本机硬件编码器与 VMAF 模型…");
                 } else {
                     ui.label(egui::RichText::new(&self.ffmpeg_ver).small().weak());
+                    if !self.ffmpeg_has_vmaf {
+                        ui.colored_label(egui::Color32::RED, "此 ffmpeg 不带 libvmaf");
+                    }
                 }
             });
         });

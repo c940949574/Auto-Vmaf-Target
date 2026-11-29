@@ -275,19 +275,48 @@ fn run_timeout(mut cmd: Command, secs: u64) -> Option<Output> {
     }
 }
 
+fn which_in_path(name: &str) -> Option<PathBuf> {
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
+}
+
+pub fn has_libvmaf(ffmpeg: &Path) -> bool {
+    Command::new(ffmpeg)
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("libvmaf"))
+        .unwrap_or(false)
+}
+
 pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
-    let candidates: Vec<PathBuf> = match explicit {
+    let mut candidates: Vec<PathBuf> = match explicit {
         Some(p) => vec![p.to_path_buf()],
-        None => FFMPEG_CANDIDATES.iter().map(PathBuf::from).collect(),
+        None => {
+            let mut v: Vec<PathBuf> = FFMPEG_CANDIDATES.iter().map(PathBuf::from).collect();
+            let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+            if let Some(p) = which_in_path(exe_name) {
+                v.push(p);
+            }
+            v
+        }
     };
+    candidates.dedup();
+    let mut fallback: Option<(PathBuf, PathBuf)> = None;
     for exe in candidates {
         if exe.is_file() {
             let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
             let probe = exe.with_file_name(probe_name);
-            return Ok((exe, probe));
+            if has_libvmaf(&exe) {
+                return Ok((exe, probe));
+            }
+            if fallback.is_none() {
+                fallback = Some((exe, probe));
+            }
         }
     }
-    bail!("找不到 ffmpeg；用 --ffmpeg 显式指定路径")
+    fallback.ok_or_else(|| anyhow!("找不到 ffmpeg；用 --ffmpeg 显式指定路径"))
 }
 
 pub fn version_line(ffmpeg: &Path) -> String {
@@ -455,7 +484,8 @@ pub fn detect_models(ffmpeg: &Path) -> Vec<ModelInfo> {
     models
 }
 
-pub fn encode_clip(cfg: &SearchConfig, start: f64, kbps: u32, out: &Path) -> Result<()> {
+/// 把采样段切一次无损 FFV1 中间片段，后续所有码率试验复用，避免反复 seek 源。
+pub fn make_ref_clip(cfg: &SearchConfig, start: f64, out: &Path) -> Result<()> {
     let mut cmd = Command::new(&cfg.ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-nostdin")
@@ -467,6 +497,29 @@ pub fn encode_clip(cfg: &SearchConfig, start: f64, kbps: u32, out: &Path) -> Res
         .arg(format!("{:.3}", cfg.clip))
         .arg("-i")
         .arg(&cfg.input)
+        .arg("-an")
+        .arg("-sn")
+        .arg("-dn")
+        .arg("-c:v")
+        .arg("ffv1")
+        .arg("-level")
+        .arg("3")
+        .arg("-g")
+        .arg("1")
+        .arg("-y")
+        .arg(out);
+    run_cmd(&mut cmd)?;
+    Ok(())
+}
+
+pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -> Result<()> {
+    let mut cmd = Command::new(&cfg.ffmpeg);
+    cmd.arg("-hide_banner")
+        .arg("-nostdin")
+        .arg("-loglevel")
+        .arg("error")
+        .arg("-i")
+        .arg(ref_clip)
         .arg("-an")
         .arg("-sn")
         .arg("-dn")
@@ -498,10 +551,8 @@ pub fn encode_clip(cfg: &SearchConfig, start: f64, kbps: u32, out: &Path) -> Res
 
 pub fn measure_vmaf(
     ffmpeg: &Path,
-    src: &Path,
+    ref_clip: &Path,
     enc: &Path,
-    start: f64,
-    clip: f64,
     fps: f64,
     work: &Path,
     tag: &str,
@@ -522,12 +573,8 @@ pub fn measure_vmaf(
         .arg("error")
         .arg("-i")
         .arg(enc)
-        .arg("-ss")
-        .arg(format!("{start:.3}"))
-        .arg("-t")
-        .arg(format!("{clip:.3}"))
         .arg("-i")
-        .arg(src)
+        .arg(ref_clip)
         .arg("-filter_complex")
         .arg(vf)
         .arg("-an")
@@ -544,7 +591,7 @@ pub fn measure_vmaf(
 fn evaluate(
     cfg: &SearchConfig,
     meta: &Meta,
-    start: f64,
+    ref_clip: &Path,
     tag: u32,
     work: &Path,
     cache: &mut HashMap<u32, f64>,
@@ -556,13 +603,11 @@ fn evaluate(
         return Ok(v);
     }
     let enc = work.join(format!("enc_{tag}_{kbps}.mkv"));
-    encode_clip(cfg, start, kbps, &enc)?;
+    encode_clip(cfg, ref_clip, kbps, &enc)?;
     let score = measure_vmaf(
         &cfg.ffmpeg,
-        &cfg.input,
+        ref_clip,
         &enc,
-        start,
-        cfg.clip,
         meta.fps,
         work,
         &format!("{tag}_{kbps}"),
@@ -578,7 +623,7 @@ fn evaluate(
 fn search_one(
     cfg: &SearchConfig,
     meta: &Meta,
-    start: f64,
+    ref_clip: &Path,
     tag: u32,
     work: &Path,
     log: &dyn Fn(&str),
@@ -607,7 +652,7 @@ fn search_one(
 
     let mut found: Option<u32> = None;
     for &r in &rates {
-        let s = evaluate(cfg, meta, start, tag, work, &mut cache, &mut trials, r, log)?;
+        let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, r, log)?;
         if s >= cfg.threshold {
             found = Some(r);
             break;
@@ -628,15 +673,19 @@ fn search_one(
         (rates[0] / 4).max(50)
     };
     if idx == 0 {
-        while lo >= 50 {
+        while lo >= 50 && lo < hi {
             let s = evaluate(
-                cfg, meta, start, tag, work, &mut cache, &mut trials, lo, log,
+                cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, lo, log,
             )?;
             if s < cfg.threshold {
                 break;
             }
             hi = lo;
-            lo = (lo / 2).max(50);
+            let next = (lo / 2).max(50);
+            if next >= lo {
+                break;
+            }
+            lo = next;
         }
     }
 
@@ -652,7 +701,7 @@ fn search_one(
             }
         }
         let s = evaluate(
-            cfg, meta, start, tag, work, &mut cache, &mut trials, mid, log,
+            cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, mid, log,
         )?;
         if s >= cfg.threshold {
             hi = mid;
@@ -660,7 +709,35 @@ fn search_one(
             lo = mid;
         }
     }
-    Ok((hi, cache[&hi], trials))
+
+    // VMAF 对码率并非严格单调：收敛后对达标点下方、不达标点上方各复验。
+    let mut best = hi;
+    for _ in 0..2 {
+        let probe = (best as f64 * 0.97).round() as u32;
+        if probe <= lo || probe >= best {
+            break;
+        }
+        let s = evaluate(
+            cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log,
+        )?;
+        if s >= cfg.threshold {
+            best = probe;
+        } else {
+            lo = probe;
+            break;
+        }
+    }
+    let probe_up = (lo as f64 * 1.03).round() as u32;
+    if probe_up > lo && probe_up < best {
+        let s = evaluate(
+            cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe_up, log,
+        )?;
+        if s >= cfg.threshold {
+            best = probe_up;
+        }
+    }
+
+    Ok((best, cache[&best], trials))
 }
 
 pub fn run_search<F, G>(cfg: &SearchConfig, log: F, progress: G) -> Result<(Meta, Vec<Row>)>
@@ -672,6 +749,16 @@ where
         bail!("输入文件不存在: {}", cfg.input.display());
     }
     let meta = probe_video(&cfg.ffprobe, &cfg.input)?;
+
+    let mut cfg = cfg.clone();
+    if meta.duration < cfg.clip + 1.0 {
+        let new_clip = (meta.duration / 2.0).max(2.0);
+        log(&format!(
+            "视频仅 {:.1}s，片段长度由 {:.1}s 自动调整为 {:.1}s",
+            meta.duration, cfg.clip, new_clip
+        ));
+        cfg.clip = new_clip;
+    }
 
     let mut times: Vec<(String, f64)> = Vec::new();
     if cfg.at.is_empty() {
@@ -689,18 +776,23 @@ where
     }
     times.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    for (label, start) in &times {
-        if *start < 0.0 || *start + cfg.clip > meta.duration + 1e-6 {
-            bail!(
-                "片段 {label} 越界: {} ~ {} (视频时长 {})",
+    times.retain(|(label, start)| {
+        let ok = *start >= 0.0 && *start + cfg.clip <= meta.duration + 1e-6;
+        if !ok {
+            log(&format!(
+                "跳过 {label}: {} ~ {} 超出视频时长 {}",
                 fmt_time(*start),
                 fmt_time(*start + cfg.clip),
                 fmt_time(meta.duration)
-            );
+            ));
         }
+        ok
+    });
+    if times.is_empty() {
+        bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
     }
 
-    let total = times.len().max(1);
+    let total = times.len();
     let work = tempfile::tempdir().context("创建临时目录失败")?;
     let mut rows = Vec::new();
     for (i, (label, start)) in times.iter().enumerate() {
@@ -712,7 +804,13 @@ where
             fmt_time(*start)
         ));
         progress(i as f32 / total as f32);
-        let (kbps, vmaf, trials) = search_one(cfg, &meta, *start, i as u32, work.path(), &log)?;
+
+        let ref_clip = work.path().join(format!("ref_{i}.mkv"));
+        log("  切无损中间片段…");
+        make_ref_clip(&cfg, *start, &ref_clip)?;
+
+        let (kbps, vmaf, trials) =
+            search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), &log)?;
         let pass = vmaf >= cfg.threshold;
         log(&format!(
             "  => {} {} kbps, VMAF {:.2}",

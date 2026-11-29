@@ -1,0 +1,127 @@
+# AutoVmafTarget
+
+在硬件编码器（NVENC / QSV / AMF / VAAPI 等）上，找出达到指定 VMAF 分数的最低码率。
+
+- 启动时探测本机 ffmpeg 支持的每一种硬件编码器，逐个实跑 1 帧验证可用性，不可用的置灰
+- 探测本机可用的 VMAF 模型，并按视频分辨率、帧率推荐一个
+- 目标 VMAF 可自定义
+- GUI + CLI 双入口
+- 输出 CSV，记录每次码率试验的分数
+
+## 工作流程
+
+1. 用 `ffprobe` 读取视频时长、分辨率、帧率
+2. 在指定时间点采样（默认 `00:05:15` 与视频正中各一段）
+3. 每段先切一次 FFV1 无损中间片段，后续所有码率试验复用它，避免反复 seek 源
+4. 粗扫码率 → 二分定位 → 对达标点下方、不达标点上方各复验一次
+5. 取各段最低达标码率的最大值，作为全局建议码率
+
+第 4 步的复验是必要的：VMAF 对码率并非严格单调，局部可能出现「码率更高、分数更低」，纯二分会被骗。
+
+## 依赖
+
+- Windows 10/11（当前 CI 产物为 win64）
+- 一个带 `libvmaf` 滤镜的 ffmpeg 构建，并且支持你的硬件编码器
+  - 推荐 [BtbN FFmpeg-Builds](https://github.com/BtbN/FFmpeg-Builds) master 构建，内置 `vmaf_v1.0.16` 模型
+- 对应 GPU 驱动（NVIDIA / Intel / AMD）
+
+ffmpeg 查找顺序：
+
+1. `--ffmpeg` 显式指定
+2. 程序内置候选路径
+3. 系统 `PATH`
+
+找到后会校验 `-filters` 是否包含 `libvmaf`，不含则继续找下一个；全部不含时回退到第一个可执行文件，并在界面顶部标红提示。
+
+## 构建
+
+```bash
+cargo build --release
+```
+
+产物：
+
+| 文件 | 说明 |
+|---|---|
+| `target/release/AutoVmafTarget.exe` | CLI |
+| `target/release/AutoVmafTargetGui.exe` | GUI |
+
+## 使用
+
+### GUI
+
+双击 `AutoVmafTargetGui.exe`：
+
+1. 选择视频
+2. 选编码器（不可用的置灰，并标注原因）
+3. 填目标 VMAF
+4. 选 VMAF 模型，或点「按视频推荐」
+5. 开始搜索，结果可导出 CSV
+
+### CLI
+
+```bash
+AutoVmafTarget.exe -i "D:\video.mp4"
+```
+
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `-i, --input` | 必填 | 输入视频 |
+| `--ffmpeg` | 自动 | 指定 ffmpeg.exe |
+| `--codec` | `av1_nvenc` | 硬件编码器 |
+| `--threshold` | `95` | 目标 VMAF |
+| `--model` | `vmaf_v1.0.16_3d0h` | VMAF 模型 |
+| `--at` | `00:05:15` | 采样起点，可重复 |
+| `--no-center` | 关 | 不追加视频正中片段 |
+| `--clip` | `15` | 片段长度（秒） |
+| `--preset` / `--tune` | `p6` / `hq` | 仅对 NVENC 生效 |
+| `--bitrate-min` / `--bitrate-max` | 自动 | 码率范围（kbps） |
+| `--max-iter` | `7` | 二分次数 |
+| `--out` | 自动 | CSV 输出路径 |
+| `--dry-run` | 关 | 只打印计划，不执行 |
+
+短视频自动适配：
+
+- 时长不足 `05:15 + clip` 时，该段自动跳过并提示
+- 片段长度超过视频时长一半时，自动缩短
+
+## VMAF 模型
+
+| 模型 | 推荐场景 |
+|---|---|
+| `vmaf_v1.0.16_3d0h` | 1080p 默认 |
+| `vmaf_v1.0.16_5d0h` | ≥1080p 且 ≥50fps |
+| `vmaf_v1.0.16_1d5h_2160` | 4K |
+| `vmaf_v0.6.1` | 旧版兼容 |
+
+模型必须由 ffmpeg 构建内置。程序启动时逐个实跑探测，不可用的标灰并注明原因（如「需更高分辨率输入」）。
+
+## 输出
+
+CSV 列：
+
+```
+clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,pass,trials
+```
+
+`trials` 形如 `1500:94.31;1250:93.88`，记录该段每次码率试验的 VMAF，便于回看非单调情况。
+
+## CI
+
+GitHub Actions，`windows-latest`：
+
+- push / PR：`cargo build --release` + `cargo test --release`
+- 上传 artifact：CLI 与 GUI 两个 exe
+- 推送 `v*` tag：自动创建 Release 并附加两个 exe
+
+托管 runner 没有 GPU，CI 只负责构建与单元测试，不跑真实 NVENC / VMAF 基准。
+
+## 已知限制
+
+- VMAF 对码率不是严格单调，复验能降低误判，但不保证数学意义上的最优
+- 需要本机 GPU 才能实际运行基准
+- FFV1 无损中间片段会占临时空间（1080p60、15s 约数百 MB），运行结束自动清理
+
+## License
+
+MIT
