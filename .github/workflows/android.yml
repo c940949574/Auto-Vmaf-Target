@@ -16,23 +16,28 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install cargo-apk --locked
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
+      # ubuntu-latest 已预装 Android SDK（含 cmdline-tools / platform / build-tools），
+      # 不要再用 setup-android@v3：它会去装已被 Google 下架的 `tools` 包而失败。
+      - name: Locate Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          test -d "$ANDROID_HOME" || { echo "ANDROID_HOME 未设置"; exit 1; }
+          echo "ANDROID_NDK_ROOT=$ANDROID_NDK_ROOT"
+          ls "$ANDROID_HOME/ndk" 2>/dev/null || true
 
-      - name: Install NDK
-        run: sdkmanager "ndk;27.2.12479018" "platforms;android-35" "build-tools;35.0.0"
+      - name: Pick NDK
+        run: |
+          NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* | head -1)
+          echo "NDK_DIR=$NDK_DIR"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
 
       - name: Check (cross-compile)
         working-directory: android
         run: cargo check --target aarch64-linux-android
-        env:
-          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
 
       - name: Build APK
         working-directory: android
         run: cargo apk build --release --target aarch64-linux-android
-        env:
-          ANDROID_NDK_ROOT: ${{ env.ANDROID_HOME }}/ndk/27.2.12479018
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
