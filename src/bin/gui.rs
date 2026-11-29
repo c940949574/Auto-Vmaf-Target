@@ -342,7 +342,11 @@ impl App {
                         .unwrap_or(0);
                     self.detecting = false;
                     self.log.push(format!(
-                        "检测完成：{usable_enc} 个可用硬件编码器，{usable_model} 个可用 VMAF 模型"
+                        "检测完成：{} 个编码器（{} 个可用），{} 个 VMAF 模型（{} 可用）",
+                        self.encoders.len(),
+                        usable_enc,
+                        self.models.len(),
+                        usable_model
                     ));
                 }
                 Ev::Log(s) => self.log.push(s),
@@ -428,30 +432,51 @@ impl eframe::App for App {
                 let current = self
                     .encoders
                     .get(self.enc_idx)
-                    .map(|e| e.label.clone())
+                    .map(|e| {
+                        if e.usable {
+                            e.label.clone()
+                        } else {
+                            format!("{}（不可用）", e.label)
+                        }
+                    })
                     .unwrap_or_else(|| "—".into());
+                // 弹层高度按「按钮下方还剩多少空间」算，窗口再小也不会被底边裁掉
+                let screen = ui.ctx().screen_rect();
+                let combo_w = (screen.width() * 0.26).clamp(200.0, 340.0);
+                let popup_h = (screen.bottom() - ui.next_widget_position().y - 44.0)
+                    .clamp(120.0, 360.0);
                 let mut new_idx = None;
-                egui::ComboBox::from_id_salt("enc").selected_text(current).show_ui(
-                    ui,
-                    |ui| {
+                egui::ComboBox::from_id_salt("enc")
+                    .width(combo_w)
+                    .height(popup_h)
+                    .truncate()
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        // 弹层高度依赖上一帧尺寸：按实际条目数给最小高度（条目多时封顶到可用高度），
+                        // 既不会只露出两三行，也不会在条目少时留一片空白
+                        let content_h = self.encoders.len() as f32 * 24.0;
+                        ui.set_min_height(content_h.min(popup_h - 12.0));
+                        ui.ctx().request_repaint();
                         for (i, e) in self.encoders.iter().enumerate() {
                             let text = if e.usable {
                                 e.label.clone()
                             } else {
-                                format!("{}（{}）", e.label, e.note)
+                                format!("{}（不可用）", e.label)
                             };
-                            if ui
-                                .add_enabled(
-                                    e.usable,
-                                    egui::SelectableLabel::new(self.enc_idx == i, text),
-                                )
-                                .clicked()
-                            {
+                            let resp = ui.add_enabled(
+                                e.usable,
+                                egui::SelectableLabel::new(self.enc_idx == i, text),
+                            );
+                            let resp = if e.note.is_empty() {
+                                resp
+                            } else {
+                                resp.on_hover_text(&e.note)
+                            };
+                            if resp.clicked() {
                                 new_idx = Some(i);
                             }
                         }
-                    },
-                );
+                    });
                 if let Some(i) = new_idx {
                     self.enc_idx = i;
                     if let Some(e) = self.encoders.get(i) {
@@ -475,36 +500,44 @@ impl eframe::App for App {
                         if m.usable {
                             m.name.clone()
                         } else {
-                            format!("{}（{}）", m.name, m.note)
+                            format!("{}（不可用）", m.name)
                         }
                     })
                     .unwrap_or_else(|| "—".into());
+                let screen = ui.ctx().screen_rect();
+                let combo_w = (screen.width() * 0.22).clamp(190.0, 300.0);
+                let popup_h = (screen.bottom() - ui.next_widget_position().y - 44.0)
+                    .clamp(110.0, 220.0);
                 let mut new_idx = None;
-                egui::ComboBox::from_id_salt("model").selected_text(current).show_ui(
-                    ui,
-                    |ui| {
+                egui::ComboBox::from_id_salt("model")
+                    .width(combo_w)
+                    .height(popup_h)
+                    .truncate()
+                    .selected_text(current)
+                    .show_ui(ui, |ui| {
+                        let content_h = self.models.len() as f32 * 24.0;
+                        ui.set_min_height(content_h.min(popup_h - 12.0));
+                        ui.ctx().request_repaint();
                         for (i, m) in self.models.iter().enumerate() {
                             let text = if m.usable {
-                                if m.note.is_empty() {
-                                    m.name.clone()
-                                } else {
-                                    format!("{}（{}）", m.name, m.note)
-                                }
+                                m.name.clone()
                             } else {
-                                format!("{}（{}）", m.name, m.note)
+                                format!("{}（不可用）", m.name)
                             };
-                            if ui
-                                .add_enabled(
-                                    m.usable,
-                                    egui::SelectableLabel::new(self.model_idx == i, text),
-                                )
-                                .clicked()
-                            {
+                            let resp = ui.add_enabled(
+                                m.usable,
+                                egui::SelectableLabel::new(self.model_idx == i, text),
+                            );
+                            let resp = if m.note.is_empty() {
+                                resp
+                            } else {
+                                resp.on_hover_text(&m.note)
+                            };
+                            if resp.clicked() {
                                 new_idx = Some(i);
                             }
                         }
-                    },
-                );
+                    });
                 if let Some(i) = new_idx {
                     self.model_idx = i;
                 }
@@ -691,8 +724,9 @@ impl eframe::App for App {
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 780.0])
-            .with_min_inner_size([760.0, 560.0]),
+            .with_inner_size([1100.0, 820.0])
+            .with_min_inner_size([720.0, 520.0])
+            .with_resizable(true),
         ..Default::default()
     };
     eframe::run_native(
