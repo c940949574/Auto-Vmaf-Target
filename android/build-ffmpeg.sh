@@ -1,0 +1,91 @@
+#!/usr/bin/env bash
+# 在 CI 上交叉编译 Android arm64 的 ffmpeg / ffprobe。
+# 关键：libvmaf 3.x 把 v1 模型编译进库，运行时用 model=version=vmaf_v1.0.16_3d0h 即可，
+#       不需要外部模型文件；xpsnr 是 FFmpeg 原生滤镜，不需要额外库。
+set -euo pipefail
+
+NDK="${ANDROID_NDK_ROOT:?ANDROID_NDK_ROOT 未设置}"
+HOST=aarch64-linux-android
+API=28
+TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
+PREFIX="$(pwd)/android/prefix"
+OUT="$(pwd)/android/jniLibs/arm64-v8a"
+
+mkdir -p "$PREFIX" "$OUT"
+
+export CC="$TOOLCHAIN/$HOST$API-clang"
+export CXX="$TOOLCHAIN/$HOST$API-clang++"
+export AR="$TOOLCHAIN/llvm-ar"
+export RANLIB="$TOOLCHAIN/llvm-ranlib"
+export SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
+export CFLAGS="-O2 -fPIC -static"
+export CXXFLAGS="-O2 -fPIC -static"
+
+fetch() {
+  local url="$1" dest="$2"
+  if [ ! -f "$dest" ]; then
+    echo "下载 $url"
+    curl -fsSL "$url" -o "$dest"
+  fi
+}
+
+# ---------- libsvm（libvmaf 依赖） ----------
+fetch "https://github.com/cjlin1/libsvm/archive/refs/tags/v3.31.tar.gz" libsvm.tar.gz
+[ -d libsvm-3.31 ] || tar xzf libsvm.tar.gz
+make -C libsvm-3.31 lib LIBSVM_LIB="$PREFIX/lib/libsvm.a" CC="$CC" AR="$AR" 2>/dev/null || {
+  "$CC" -O2 -fPIC -c libsvm-3.31/svm.cpp -o libsvm-3.31/svm.o
+  "$AR" rcs "$PREFIX/lib/libsvm.a" libsvm-3.31/svm.o
+}
+
+# ---------- libvmaf 3.2.1 ----------
+fetch "https://github.com/Netflix/vmaf/archive/refs/tags/v3.2.1.tar.gz" vmaf.tar.gz
+[ -d vmaf-3.2.1 ] || tar xzf vmaf.tar.gz
+cmake -S vmaf-3.2.1/libvmaf -B vmaf-build \
+  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+  -DCMAKE_SYSROOT="$SYSROOT" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+  -DENABLE_STATIC=ON -DBUILD_SHARED_LIBS=OFF \
+  -DCMAKE_FIND_ROOT_PATH="$PREFIX;$SYSROOT" \
+  -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
+  -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
+cmake --build vmaf-build -j"$(nproc)"
+cmake --install vmaf-build
+
+# ---------- SVT-AV1 2.3.0 ----------
+fetch "https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v2.3.0/SVT-AV1-v2.3.0.tar.gz" svt.tar.gz
+[ -d SVT-AV1-v2.3.0 ] || tar xzf svt.tar.gz
+cmake -S SVT-AV1-v2.3.0 -B svt-build \
+  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+  -DCMAKE_SYSTEM_NAME=Android -DCMAKE_SYSTEM_VERSION=$API \
+  -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a -DCMAKE_ANDROID_NDK="$NDK" \
+  -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+  -DBUILD_SHARED_LIBS=OFF -DSVT_AV1_LTO=OFF
+cmake --build svt-build -j"$(nproc)"
+cmake --install svt-build
+
+# ---------- FFmpeg ----------
+fetch "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg.tar.xz
+[ -d ffmpeg-7.1.1 ] || tar xJf ffmpeg.tar.xz
+cd ffmpeg-7.1.1
+./configure \
+  --target-os=android --arch=aarch64 --cpu=armv8-a \
+  --cross-prefix="$TOOLCHAIN/$HOST-" \
+  --cc="$CC" --cxx="$CXX" --nm="$TOOLCHAIN/llvm-nm" \
+  --sysroot="$SYSROOT" \
+  --extra-cflags="-I$PREFIX/include -static" \
+  --extra-ldflags="-L$PREFIX/lib -static" \
+  --pkg-config="$(command -v pkg-config)" \
+  --pkg-config-flags="--static" \
+  --enable-static --disable-shared \
+  --enable-gpl --enable-version3 \
+  --enable-libvmaf --enable-libsvtav1 \
+  --enable-filter=xpsnr --enable-filter=ssim \
+  --enable-encoder=libsvtav1,libaom_av1 \
+  --enable-protocol=file --enable-demuxer=matroska,mov,flv \
+  --enable-muxer=matroska,null
+make -j"$(nproc)"
+
+# 可执行文件必须改名 .so 放进 jniLibs：
+# Android 只允许从 nativeLibraryDir 执行代码，assets/filesDir + chmod 在 10+ 已失效。
+cp ffmpeg "$OUT/libffmpeg.so"
+cp ffprobe "$OUT/libffprobe.so"
+ls -lh "$OUT"

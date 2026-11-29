@@ -1,0 +1,34 @@
+name: Android ffmpeg (manual)
+
+# ffmpeg 交叉编译约 1 小时以上，只在手动触发时跑，避免拖慢常规 CI。
+on:
+  workflow_dispatch:
+
+jobs:
+  ffmpeg:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build nasm yasm pkg-config
+
+      - name: Pick NDK
+        run: |
+          NDK_DIR=$(ls -d "$ANDROID_HOME"/ndk/* | head -1)
+          echo "NDK_DIR=$NDK_DIR"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+
+      - name: Build ffmpeg for Android arm64
+        working-directory: android
+        run: bash build-ffmpeg.sh
+
+      - name: Upload native libs
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-ffmpeg-arm64
+          path: android/jniLibs/arm64-v8a/*.so
+          if-no-files-found: error
