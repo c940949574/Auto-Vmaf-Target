@@ -71,7 +71,7 @@ AutoVmafTarget.exe --doc av1_qsv      # 只看一个
 | `--parallel` | `0` | 仅 CPU 编码器生效；`0` = 自动 |
 | `--no-psnr` / `--no-ssim` | 关 / 关 | PSNR、SSIM 默认都开；加 `--no-*` 关掉 |
 | `--xpsnr` | 关 | 计算 XPSNR（默认关：要拆两路输出，+30~40%） |
-| `--random-clips` / `--seed` | `0` / `1` | 随机片段数（分层随机覆盖全片）；`0` = 关闭，用 `--at` + 正中 |
+| `--random-clips` / `--seed` | `0` / `1` | 随机片段数（分层随机覆盖全片）；`0` = 关闭，用 `--at` + 正中。`--seed 0` = 每次自动生成（实际值写进日志与 CSV） |
 | `--out` / `--dry-run` | 自动 / 关 | CSV 路径；只打印计划 |
 | `--full` | 关 | 搜索完成后整片压缩 + 全片测量（不做为默认流程；GUI 里拆成「全片压缩」「全片测量」两个按钮，可反复测） |
 | `--full-out` | 源文件同目录 | 整片输出路径；已存在则自动加序号，绝不覆盖 |
@@ -100,6 +100,7 @@ AutoVmafTarget.exe -i video.mkv --random-clips 6 --clip 5 --seed 7
 
 - 算法：把 `[0, 时长-片段]` 均分成 N 段，每段内用 splitmix64（种子 = `--seed`）取一个起点。分层保证覆盖全片，不会六段全挤在开头，也不会互相重叠
 - 可复现：同 seed + 同段数 + 同时长 + 同视频 → 起点完全一致，换机器也一样；换 seed 就换一组
+- **想要每次都不一样**：`--seed 0`（GUI 里把 seed 拖到 0，或点旁边的「换一组」）。自动生成的实际值会打进日志和 CSV 的 `seed` 列，看到中意的组合抄回来就能复现——随机性由人触发，可复现性由值保证
 - 标记为 `r1..rN`，与手动起点的 `00:05:15` / `center` 在 CSV 里能区分
 - 一旦启用就忽略 `--at` / `--center`（GUI 里那一行会切成「起点预览」，直接显示前几段落在哪）
 - 段数 × 段长不要超过片长；放不下时会直接报错，不会静默少测
@@ -151,8 +152,10 @@ AutoVmafTarget.exe -i video.mkv --random-clips 6 --clip 5 --seed 7
 ## 输出
 
 ```
-clip,label,start_sec,end_sec,bitrate_kbps,actual_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials
+clip,label,start_sec,end_sec,bitrate_kbps,actual_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials,seed
 ```
+
+最后一列 `seed` 是这次随机采样用的种子（0 = 没用随机片段，走手动起点）。想复现某次结果，把它填回 `--seed` 即可。
 
 `bitrate_kbps` 是喂给编码器的**目标码率**，`actual_kbps` 是压完后按「文件大小 ÷ 片段秒数」算出的**实际平均码率**。硬件编码器在短片段的 VBR 下经常偏离目标（实测 5000 目标压出 4705），这两个数分开看才知道该按哪个去压全片。
 

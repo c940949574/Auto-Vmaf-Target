@@ -328,6 +328,15 @@ impl App {
     }
 
     fn start(&mut self) {
+        // seed 填 0 = 这次随便给一组：先定下来再组 cfg，日志里留痕才能复现
+        let mut seed_note = None;
+        if self.random_clips > 0 && self.seed == 0 {
+            self.seed = autovmaftarget::random_seed();
+            seed_note = Some(format!(
+                "自动生成随机 seed {}（想复现这组起点就填回这个值）",
+                self.seed
+            ));
+        }
         let Some(cfg) = self.make_cfg() else {
             self.log.push("先选择视频、可用编码器和模型".into());
             return;
@@ -338,6 +347,9 @@ impl App {
         self.progress = 0.0;
         self.log.clear();
         self.rows.clear();
+        if let Some(n) = seed_note {
+            self.log.push(n);
+        }
 
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -912,10 +924,19 @@ impl eframe::App for App {
                     ui.add_enabled(
                         self.random_clips > 0,
                         egui::DragValue::new(&mut self.seed)
-                            .range(1..=999_999)
+                            .range(0..=autovmaftarget::SEED_MAX)
                             .prefix("seed "),
                     )
-                    .on_hover_text("同 seed + 同段数 + 同时长 → 起点完全一致，可复现");
+                    .on_hover_text(
+                        "同 seed 可复现；0 = 每次开始时自动换一组（生成的实际值会写进日志与 CSV）",
+                    );
+                    if ui
+                        .add_enabled(self.random_clips > 0, egui::Button::new("换一组"))
+                        .on_hover_text("生成一个新 seed，值会留在框里，想复现就记着它")
+                        .clicked()
+                    {
+                        self.seed = autovmaftarget::random_seed();
+                    }
                 });
                 ui.horizontal(|ui| {
                     if self.random_clips > 0 {
@@ -923,7 +944,9 @@ impl eframe::App for App {
                             "随机模式：{} 段 × {:.1}s，忽略手动起点",
                             self.random_clips, self.clip
                         );
-                        if let Some(m) = &self.meta {
+                        if self.seed == 0 {
+                            line.push_str("；seed 将在点「开始搜索」时生成并写进日志");
+                        } else if let Some(m) = &self.meta {
                             let rc = autovmaftarget::RandomClips::new(self.random_clips, self.seed);
                             let starts = autovmaftarget::random_starts(m.duration, self.clip, rc);
                             let head: Vec<String> = starts

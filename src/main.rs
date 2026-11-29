@@ -40,7 +40,7 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     random_clips: usize,
 
-    /// 随机采样种子（同 seed + 同段数 + 同时长 → 起点完全一致）
+    /// 随机采样种子；0 = 每次自动换一组（生成的实际值会打进日志与 CSV，可据此复现）
     #[arg(long, default_value_t = 1)]
     seed: u64,
 
@@ -290,6 +290,12 @@ fn main() -> Result<()> {
         }
         let mut dry_cfg = cfg.clone();
         dry_cfg.clip = clip;
+        let mut auto_seed = false;
+        if let Some(rc) = dry_cfg.random {
+            let seed = autovmaftarget::resolve_seed(rc.seed);
+            auto_seed = seed != rc.seed;
+            dry_cfg.random = Some(autovmaftarget::RandomClips { seed, ..rc });
+        }
 
         let plan = autovmaftarget::sampling_plan(&dry_cfg, &meta)?;
         for note in &plan.skipped {
@@ -298,12 +304,17 @@ fn main() -> Result<()> {
         if plan.times.is_empty() {
             bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
         }
-        if let Some(rc) = cfg.random {
+        if let Some(rc) = dry_cfg.random {
             println!(
-                "随机   : {} 段 × {:.1}s，seed {}（分层随机，同 seed 可复现；忽略 --at/--center）",
+                "随机   : {} 段 × {:.1}s，seed {}{}｜分层随机，忽略 --at/--center",
                 rc.count.max(1),
                 cfg.clip,
-                rc.seed
+                rc.seed,
+                if auto_seed {
+                    "（本次自动生成，想复现就传这个值）"
+                } else {
+                    ""
+                }
             );
         }
         println!("\n采样计划（{} 段 × {:.1}s）", plan.times.len(), clip);

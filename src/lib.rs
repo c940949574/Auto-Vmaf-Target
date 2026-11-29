@@ -150,6 +150,27 @@ fn splitmix64(state: &mut u64) -> u64 {
     z ^ (z >> 31)
 }
 
+/// 随机种子的取值范围上限（与 GUI 输入框一致）
+pub const SEED_MAX: u64 = 999_999;
+
+/// 生成一个新的随机种子（1..=SEED_MAX）。
+/// 熵来自纳秒时间 + 进程 id + 栈地址（ASLR），只用于挑片段，不做密码学用途。
+pub fn random_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let stack = &nanos as *const u64 as u64;
+    let mut st = nanos ^ ((std::process::id() as u64) << 32) ^ stack;
+    let _ = splitmix64(&mut st);
+    (splitmix64(&mut st) % SEED_MAX) + 1
+}
+
+/// `seed == 0` 表示「这次随便给一个」：自动生成并返回；其他值原样返回。
+pub fn resolve_seed(seed: u64) -> u64 {
+    if seed == 0 { random_seed() } else { seed }
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
     pub input: PathBuf,
@@ -404,6 +425,8 @@ pub struct Row {
     pub ssim: Option<f64>,
     pub pass: bool,
     pub trials: Vec<Trial>,
+    /// 随机片段用的 seed（0 = 手动起点/正中，未用随机）
+    pub seed: u64,
 }
 
 /// CSV 字段转义：含逗号、引号、换行时加引号并把内部引号翻倍。
@@ -418,7 +441,7 @@ pub fn csv_field(value: &str) -> String {
 
 impl Row {
     pub fn csv_header() -> &'static str {
-        "clip,label,start_sec,end_sec,bitrate_kbps,actual_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials"
+        "clip,label,start_sec,end_sec,bitrate_kbps,actual_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials,seed"
     }
 
     pub fn to_csv_line(&self) -> String {
@@ -447,7 +470,7 @@ impl Row {
             .collect::<Vec<_>>()
             .join(";");
         format!(
-            "{},{},{:.3},{:.3},{},{},{},{:.3},{},{},{},{},{}",
+            "{},{},{:.3},{:.3},{},{},{},{:.3},{},{},{},{},{},{}",
             self.clip,
             csv_field(&self.label),
             self.start,
@@ -460,7 +483,8 @@ impl Row {
             fmt_opt(self.psnr),
             fmt_opt(self.ssim),
             if self.pass { "yes" } else { "no" },
-            csv_field(&trials)
+            csv_field(&trials),
+            self.seed
         )
     }
 }
@@ -2103,11 +2127,18 @@ where
     }
 
     if let Some(rc) = cfg.random {
+        let seed = resolve_seed(rc.seed);
+        if seed != rc.seed {
+            log(&format!(
+                "随机种子：{seed}（本次自动生成；想复现这组起点就传 --seed {seed}）"
+            ));
+        }
+        cfg.random = Some(RandomClips { seed, ..rc });
         log(&format!(
-            "随机采样：{} 段 × {:.1}s，seed {}（分层随机，同 seed 可复现；忽略 --at/--center）",
+            "随机采样：{} 段 × {:.1}s，seed {}（分层随机；忽略 --at/--center）",
             rc.count.max(1),
             cfg.clip,
-            rc.seed
+            seed
         ));
     }
     let plan = sampling_plan(&cfg, &meta)?;
@@ -2182,6 +2213,7 @@ where
                     ssim: score.ssim,
                     pass,
                     trials,
+                    seed: cfg.random.map(|r| r.seed).unwrap_or(0),
                 });
                 progress((i + 1) as f32 / total as f32);
             }
@@ -2396,6 +2428,7 @@ mod tests {
                 psnr: Some(40.0),
                 ssim: Some(0.98),
             }],
+            seed: 0,
         };
         let line = row.to_csv_line();
         assert!(line.contains("\"a,b\""));
@@ -2472,6 +2505,18 @@ mod tests {
         assert_eq!(plan.times.len(), 6);
         assert_eq!(plan.times[0].0, "r1");
         assert!(plan.times.iter().all(|(l, _)| !l.contains("center")));
+    }
+
+    #[test]
+    fn test_random_seed_rules() {
+        // 非 0 原样透传（可复现）
+        assert_eq!(resolve_seed(7), 7);
+        assert_eq!(resolve_seed(SEED_MAX), SEED_MAX);
+        // 0 = 自动生成，落在合法区间
+        for _ in 0..8 {
+            let s = resolve_seed(0);
+            assert!((1..=SEED_MAX).contains(&s), "自动 seed {s} 越界");
+        }
     }
 
     #[test]
@@ -2668,6 +2713,7 @@ mod tests {
             ssim: None,
             pass,
             trials: Vec::new(),
+            seed: 0,
         };
         assert!(recommendation_caveat(&[row("a", true), row("b", true)]).is_none());
         let warn = recommendation_caveat(&[row("a", true), row("b", false)]).unwrap();
