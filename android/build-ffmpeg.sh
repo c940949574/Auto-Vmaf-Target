@@ -116,6 +116,7 @@ if ! ./configure \
   --sysroot="$SYSROOT" \
   --extra-cflags="-I$PREFIX/include -static" \
   --extra-ldflags="-L$PREFIX/lib -static" \
+  --extra-libs="-lm" \
   --pkg-config="$(command -v pkg-config)" \
   --pkg-config-flags="--static" \
   --enable-static --disable-shared \
