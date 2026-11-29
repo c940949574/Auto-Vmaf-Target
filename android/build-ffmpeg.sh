@@ -69,16 +69,18 @@ meson install -C vmaf-build
 fetch "https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v2.3.0/SVT-AV1-v2.3.0.tar.gz" svt.tar.gz
 [ -d SVT-AV1-v2.3.0 ] || tar xzf svt.tar.gz
 cmake -S SVT-AV1-v2.3.0 -B svt-build \
-  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-  -DCMAKE_AR="$TOOLCHAIN/llvm-ar" -DCMAKE_RANLIB="$TOOLCHAIN/llvm-ranlib" \
-  -DCMAKE_SYSTEM_NAME=Android -DCMAKE_SYSTEM_VERSION=$API \
-  -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a -DCMAKE_ANDROID_NDK="$NDK" \
+  -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
+  -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DBUILD_SHARED_LIBS=OFF -DSVT_AV1_LTO=OFF
 # SVT-AV1 的构建脚本把 .a 写到 Bin/RelWithDebInfo/，该目录默认不存在；
 # 源码树和 build 树各建一份，避免相对路径歧义
 mkdir -p SVT-AV1-v2.3.0/Bin/RelWithDebInfo svt-build/Bin/RelWithDebInfo
-cmake --build svt-build -j"$(nproc)"
+if ! cmake --build svt-build -j"$(nproc)"; then
+  echo "=== SVT 失败，目录结构 ==="
+  find SVT-AV1-v2.3.0/Bin svt-build/Bin -maxdepth 3 2>/dev/null | head -30
+  exit 1
+fi
 cmake --install svt-build
 
 # ---------- FFmpeg ----------
