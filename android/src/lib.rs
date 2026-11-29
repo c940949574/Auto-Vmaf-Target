@@ -5,6 +5,25 @@
 use eframe::egui;
 use winit::platform::android::activity::AndroidApp;
 
+/// Android 系统没有 Windows 那套中文字体，egui 默认字体不含 CJK，
+/// 必须内嵌一份。这里用 MiSans VF 静态化后的 Regular（wght=330）。
+fn install_chinese_font(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "MiSans".to_owned(),
+        egui::FontData::from_static(include_bytes!("../assets/MiSans-Regular.ttf")),
+    );
+    // 放到最前：中文优先用 MiSans，其余（含 emoji）仍走默认 fallback
+    for family in [
+        egui::FontFamily::Proportional,
+        egui::FontFamily::Monospace,
+    ] {
+        let list = fonts.families.entry(family).or_default();
+        list.insert(0, "MiSans".to_owned());
+    }
+    ctx.set_fonts(fonts);
+}
+
 struct AndroidAppGui {
     version: String,
     ffmpeg_state: String,
@@ -48,7 +67,8 @@ pub fn android_main(app: AndroidApp) {
     if let Err(e) = eframe::run_native(
         "AutoVmafTarget",
         options,
-        Box::new(|_cc| {
+        Box::new(|cc| {
+            install_chinese_font(&cc.egui_ctx);
             Ok(Box::new(AndroidAppGui {
                 version: env!("CARGO_PKG_VERSION").to_string(),
                 ffmpeg_state: "待接入（第二阶段）".to_string(),
