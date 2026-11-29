@@ -171,6 +171,15 @@ pub fn resolve_seed(seed: u64) -> u64 {
     if seed == 0 { random_seed() } else { seed }
 }
 
+/// 最小有意义的码率步进：低于 25 kbps 的差别在 VMAF 上基本是噪声，
+/// 继续二分只会浪费编码时间。
+pub const MIN_BITRATE_STEP_KBPS: u32 = 25;
+
+/// 复验/二分时相对当前码率的探针偏移，至少 25 kbps。
+fn probe_offset(kbps: u32) -> u32 {
+    ((kbps as f64 * 0.03).round() as u32).max(MIN_BITRATE_STEP_KBPS)
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
     pub input: PathBuf,
@@ -1937,12 +1946,14 @@ fn eval_points(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn search_one(
     cfg: &SearchConfig,
     meta: &Meta,
     ref_clip: &Path,
     tag: u32,
     work: &Path,
+    hint: Option<u32>,
     log: &dyn Fn(&str),
 ) -> Result<(u32, Score, Vec<Trial>)> {
     let rate_plan = bitrate_plan(cfg, meta)?;
@@ -1951,69 +1962,127 @@ fn search_one(
 
     let mut cache: HashMap<u32, Score> = HashMap::new();
     let mut trials: Vec<Trial> = Vec::new();
-
     let parallel = effective_parallel(cfg);
-    let mut found: Option<u32> = None;
-    for chunk in rates.chunks(parallel) {
-        let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, chunk, parallel, log)?;
-        for &(k, s) in &res {
-            cache.insert(k, s);
-            trials.push(s.to_trial(k));
-            if found.is_none() && cfg.target.passes(&s, cfg.threshold) {
-                found = Some(k);
+
+    // hint 是上一段的达标码率，只决定「从哪里开始探」，不限制搜索范围：
+    // 达标就往下找第一个不达标点当 lo，不达标就往上找第一个达标点当 hi。
+    // 这样片段难度差很多时也不会被困在错误区间，但通常省掉整段低位粗扫。
+    let mut hi: Option<u32> = None;
+    let mut lo: Option<u32> = None;
+    if let Some(h) = hint.filter(|&x| x >= floor && x <= *rates.last().unwrap()) {
+        log(&format!("   沿用上一段结果 {h} kbps 作为起点"));
+        let s = evaluate(
+            cfg,
+            meta,
+            ref_clip,
+            tag,
+            work,
+            &mut cache,
+            &mut trials,
+            h,
+            log,
+        )?;
+        if cfg.target.passes(&s, cfg.threshold) {
+            hi = Some(h);
+            let below: Vec<u32> = rates.iter().copied().filter(|&r| r < h).collect();
+            for r in below.iter().rev() {
+                let sr = evaluate(
+                    cfg,
+                    meta,
+                    ref_clip,
+                    tag,
+                    work,
+                    &mut cache,
+                    &mut trials,
+                    *r,
+                    log,
+                )?;
+                if cfg.target.passes(&sr, cfg.threshold) {
+                    hi = Some(*r);
+                } else {
+                    lo = Some(*r);
+                    break;
+                }
+            }
+        } else {
+            lo = Some(h);
+            for r in rates.iter().copied().filter(|&r| r > h) {
+                let sr = evaluate(
+                    cfg,
+                    meta,
+                    ref_clip,
+                    tag,
+                    work,
+                    &mut cache,
+                    &mut trials,
+                    r,
+                    log,
+                )?;
+                if cfg.target.passes(&sr, cfg.threshold) {
+                    hi = Some(r);
+                    break;
+                }
+                lo = Some(r);
             }
         }
-        if found.is_some() {
-            break;
+    } else {
+        // 没有可用 hint：保持原来的并行粗扫
+        for chunk in rates.chunks(parallel) {
+            let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, chunk, parallel, log)?;
+            for (k, s) in res {
+                cache.insert(k, s);
+                trials.push(s.to_trial(k));
+                if hi.is_none() && cfg.target.passes(&s, cfg.threshold) {
+                    hi = Some(k);
+                }
+            }
+            if hi.is_some() {
+                break;
+            }
         }
     }
-    let mut hi = match found {
+
+    let mut hi = match hi {
         Some(x) => x,
         None => {
             let last = *rates.last().unwrap();
             return Ok((last, cache[&last], trials));
         }
     };
-
-    let idx = rates.iter().position(|&r| r == hi).unwrap_or(0);
-    let mut lo = if idx > 0 {
-        rates[idx - 1]
-    } else {
-        (rates[0] / 4).max(50).max(floor)
-    };
-    if idx == 0 {
-        while lo >= 50 && lo < hi {
-            if is_cancelled(cfg) {
-                return Err(CancelledError.into());
-            }
-            let s = evaluate(
-                cfg,
-                meta,
-                ref_clip,
-                tag,
-                work,
-                &mut cache,
-                &mut trials,
-                lo,
-                log,
-            )?;
-            if !cfg.target.passes(&s, cfg.threshold) {
-                break;
-            }
-            hi = lo;
-            let next = (lo / 2).max(50).max(floor);
-            if next >= lo {
-                break;
-            }
-            lo = next;
+    // lo 还没落在实测的不达标点上（例如低位全达标），从最低档的 1/4 继续往下探
+    let mut lo = lo.unwrap_or_else(|| (rates[0] / 4).max(MIN_BITRATE_STEP_KBPS).max(floor));
+    while lo >= MIN_BITRATE_STEP_KBPS && lo < hi {
+        if is_cancelled(cfg) {
+            return Err(CancelledError.into());
         }
+        let s = evaluate(
+            cfg,
+            meta,
+            ref_clip,
+            tag,
+            work,
+            &mut cache,
+            &mut trials,
+            lo,
+            log,
+        )?;
+        if !cfg.target.passes(&s, cfg.threshold) {
+            break;
+        }
+        hi = lo;
+        let next = (lo / 2).max(MIN_BITRATE_STEP_KBPS).max(floor);
+        if next >= lo {
+            break;
+        }
+        lo = next;
     }
 
     for _ in 0..cfg.max_iter {
         if is_cancelled(cfg) {
             return Err(CancelledError.into());
         }
-        if hi <= lo || hi - lo <= (hi as f64 * 0.02).max(50.0) as u32 {
+        // 最小步进 25 kbps：再细的差别落进 VMAF 噪声里，不值得再编码一次
+        if hi <= lo || hi - lo <= MIN_BITRATE_STEP_KBPS {
             break;
         }
         let mut mid = (lo + hi) / 2;
@@ -2044,10 +2113,10 @@ fn search_one(
     // VMAF 对码率并非严格单调：收敛后对达标点下方、不达标点上方各复验。
     // 这里只用局部变量 best 做上界，不再回写 hi/lo 之外的区间状态：
     // 复验结束后 hi 不再被读，best 就是最终答案；lo 只在下降复验失败时收窄，
-    // 供后面的 lo*1.03 往上探针使用。所以「复验不更新 hi」不构成逻辑缺陷。
+    // 供后面的向上探针使用。所以「复验不更新 hi」不构成逻辑缺陷。
     let mut best = hi;
     for _ in 0..2 {
-        let probe = (best as f64 * 0.97).round() as u32;
+        let probe = best.saturating_sub(probe_offset(best)).max(floor);
         if probe <= lo || probe >= best {
             break;
         }
@@ -2069,7 +2138,7 @@ fn search_one(
             break;
         }
     }
-    let probe_up = (lo as f64 * 1.03).round() as u32;
+    let probe_up = lo.saturating_add(probe_offset(lo)).min(best);
     if probe_up > lo && probe_up < best {
         let s = evaluate(
             cfg,
@@ -2171,6 +2240,8 @@ where
     let total = times.len();
     let work = tempfile::tempdir().context("创建临时目录失败")?;
     let mut rows = Vec::new();
+    // 上一段的达标码率作为下一段的搜索起点；各段只差一个起点，不共享判定结果
+    let mut hint: Option<u32> = None;
     let mut cancelled = false;
     for (i, (label, start)) in times.iter().enumerate() {
         if is_cancelled(&cfg) {
@@ -2190,8 +2261,9 @@ where
         log("  切无损中间片段…");
         make_ref_clip(&cfg, *start, &ref_clip)?;
 
-        match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), &log) {
+        match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), hint, &log) {
             Ok((kbps, score, trials)) => {
+                hint = Some(kbps);
                 let pass = cfg.target.passes(&score, cfg.threshold);
                 log(&format!(
                     "  => {} {} kbps, {}",
@@ -2505,6 +2577,16 @@ mod tests {
         assert_eq!(plan.times.len(), 6);
         assert_eq!(plan.times[0].0, "r1");
         assert!(plan.times.iter().all(|(l, _)| !l.contains("center")));
+    }
+
+    #[test]
+    fn test_min_bitrate_step_and_probe_offset() {
+        assert_eq!(MIN_BITRATE_STEP_KBPS, 25);
+        // 3% 小于 25 kb 时，探针至少偏离 25 kb，否则落进 VMAF 噪声
+        assert_eq!(probe_offset(400), 25);
+        assert_eq!(probe_offset(800), 25);
+        assert_eq!(probe_offset(1000), 30);
+        assert_eq!(probe_offset(2000), 60);
     }
 
     #[test]
