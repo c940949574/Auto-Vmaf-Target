@@ -25,6 +25,11 @@ export CXXFLAGS="-O2 -fPIC -static"
 # NDK 的 CMake toolchain 把 CMAKE_AR 写成裸名 llvm-ar；
 # 必须把 toolchain bin 加进 PATH，否则 SVT-AV1 静态库链接时找不到它。
 export PATH="$TOOLCHAIN:$PATH"
+# FFmpeg configure 用 pkg-config 找 libvmaf / SVT-AV1 的 .pc 文件
+export PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+# .pc 文件里的 prefix 已是本机绝对路径（$PREFIX），不能再映射到 Android sysroot，
+# 否则 pkg-config 会去找 $SYSROOT/home/runner/... 从而找不到库
+export PKG_CONFIG_SYSROOT_DIR=""
 
 fetch() {
   local url="$1" dest="$2"
