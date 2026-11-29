@@ -40,15 +40,30 @@ fetch "https://github.com/cjlin1/libsvm/archive/refs/tags/v331.tar.gz" libsvm.ta
 # ---------- libvmaf 3.2.1 ----------
 fetch "https://github.com/Netflix/vmaf/archive/refs/tags/v3.2.1.tar.gz" vmaf.tar.gz
 [ -d vmaf-3.2.1 ] || tar xzf vmaf.tar.gz
-cmake -S vmaf-3.2.1/libvmaf -B vmaf-build \
-  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
-  -DCMAKE_SYSROOT="$SYSROOT" -DCMAKE_INSTALL_PREFIX="$PREFIX" \
-  -DENABLE_STATIC=ON -DBUILD_SHARED_LIBS=OFF \
-  -DCMAKE_FIND_ROOT_PATH="$PREFIX;$SYSROOT" \
-  -DCMAKE_FIND_ROOT_PATH_MODE_LIBRARY=ONLY \
-  -DCMAKE_FIND_ROOT_PATH_MODE_INCLUDE=ONLY
-cmake --build vmaf-build -j"$(nproc)"
-cmake --install vmaf-build
+# libvmaf 3.x 用 meson（不是 CMake），模型编译进库
+meson setup vmaf-build vmaf-3.2.1/libvmaf \
+  --prefix="$PREFIX" --default-library=static \
+  -Denable_tests=false -Denable_docs=false -Denable_float=true \
+  --cross-file=/dev/stdin <<EOF
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+ar = '$AR'
+strip = '$TOOLCHAIN/llvm-strip'
+pkgconfig = 'pkg-config'
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[built-in options]
+c_args = ['-O2', '-fPIC']
+cpp_args = ['-O2', '-fPIC']
+EOF
+meson compile -C vmaf-build -j"$(nproc)"
+meson install -C vmaf-build
 
 # ---------- SVT-AV1 2.3.0 ----------
 fetch "https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v2.3.0/SVT-AV1-v2.3.0.tar.gz" svt.tar.gz
