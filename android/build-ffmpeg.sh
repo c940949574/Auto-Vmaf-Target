@@ -104,7 +104,12 @@ cmake --install svt-build
 fetch "https://ffmpeg.org/releases/ffmpeg-7.1.1.tar.xz" ffmpeg.tar.xz
 [ -d ffmpeg-7.1.1 ] || tar xJf ffmpeg.tar.xz
 cd ffmpeg-7.1.1
-./configure \
+echo "=== pkg-config 自检 ==="
+PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion SvtAv1Enc 2>&1 || true
+PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --libs SvtAv1Enc 2>&1 || true
+PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion libvmaf 2>&1 || true
+
+if ! ./configure \
   --target-os=android --arch=aarch64 --cpu=armv8-a \
   --cross-prefix="$TOOLCHAIN/$HOST-" \
   --cc="$CC" --cxx="$CXX" --nm="$TOOLCHAIN/llvm-nm" \
@@ -119,8 +124,16 @@ cd ffmpeg-7.1.1
   --enable-filter=xpsnr --enable-filter=ssim \
   --enable-encoder=libsvtav1,libaom_av1 \
   --enable-protocol=file --enable-demuxer=matroska,mov,flv \
-  --enable-muxer=matroska,null
-make -j"$(nproc)"
+  --enable-muxer=matroska,null; then
+  echo "=== FFmpeg configure 失败，config.log 尾部 ==="
+  tail -80 ffbuild/config.log 2>/dev/null
+  exit 1
+fi
+if ! make -j"$(nproc)"; then
+  echo "=== FFmpeg make 失败 ==="
+  tail -60 ffbuild/config.log 2>/dev/null
+  exit 1
+fi
 
 # 可执行文件必须改名 .so 放进 jniLibs：
 # Android 只允许从 nativeLibraryDir 执行代码，assets/filesDir + chmod 在 10+ 已失效。
