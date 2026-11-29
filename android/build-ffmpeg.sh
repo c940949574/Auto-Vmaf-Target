@@ -8,10 +8,12 @@ NDK="${ANDROID_NDK_ROOT:?ANDROID_NDK_ROOT 未设置}"
 HOST=aarch64-linux-android
 API=28
 TOOLCHAIN="$NDK/toolchains/llvm/prebuilt/linux-x86_64/bin"
-PREFIX="$(pwd)/android/prefix"
-OUT="$(pwd)/android/jniLibs/arm64-v8a"
+# 脚本从 android/ 目录执行（CI 里 working-directory: android）
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PREFIX="$ROOT/android/prefix"
+OUT="$ROOT/android/jniLibs/arm64-v8a"
 
-mkdir -p "$PREFIX" "$OUT"
+mkdir -p "$PREFIX/lib" "$PREFIX/include" "$OUT"
 
 export CC="$TOOLCHAIN/$HOST$API-clang"
 export CXX="$TOOLCHAIN/$HOST$API-clang++"
