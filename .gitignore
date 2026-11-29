@@ -2,3 +2,14 @@
 /android/target
 dist/
 *.csv
+# ffmpeg 交叉编译的第三方源码与构建目录（CI 每次重新下载）
+/android/SVT-AV1-v2.3.0
+/android/svt-build
+/android/svt-local-test*
+/android/vmaf-3.2.1
+/android/vmaf-build
+/android/libsvm-331
+/android/ffmpeg-7.1.1
+/android/prefix
+/android/*.tar.gz
+/android/*.tar.xz

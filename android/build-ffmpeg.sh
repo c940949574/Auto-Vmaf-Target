@@ -22,6 +22,9 @@ export RANLIB="$TOOLCHAIN/llvm-ranlib"
 export SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 export CFLAGS="-O2 -fPIC -static"
 export CXXFLAGS="-O2 -fPIC -static"
+# NDK 的 CMake toolchain 把 CMAKE_AR 写成裸名 llvm-ar；
+# 必须把 toolchain bin 加进 PATH，否则 SVT-AV1 静态库链接时找不到它。
+export PATH="$TOOLCHAIN:$PATH"
 
 fetch() {
   local url="$1" dest="$2"
@@ -68,14 +71,23 @@ meson install -C vmaf-build
 # ---------- SVT-AV1 2.3.0 ----------
 fetch "https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v2.3.0/SVT-AV1-v2.3.0.tar.gz" svt.tar.gz
 [ -d SVT-AV1-v2.3.0 ] || tar xzf svt.tar.gz
-cmake -S SVT-AV1-v2.3.0 -B svt-build \
+cmake -G Ninja -S SVT-AV1-v2.3.0 -B svt-build \
   -DCMAKE_TOOLCHAIN_FILE="$NDK/build/cmake/android.toolchain.cmake" \
   -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-$API \
+  -DCMAKE_AR="$TOOLCHAIN/llvm-ar" -DCMAKE_RANLIB="$TOOLCHAIN/llvm-ranlib" \
+  -DCMAKE_C_COMPILER_AR="$TOOLCHAIN/llvm-ar" \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DBUILD_SHARED_LIBS=OFF -DSVT_AV1_LTO=OFF
-# SVT-AV1 的构建脚本把 .a 写到 Bin/RelWithDebInfo/，该目录默认不存在；
-# 源码树和 build 树各建一份，避免相对路径歧义
-mkdir -p SVT-AV1-v2.3.0/Bin/RelWithDebInfo svt-build/Bin/RelWithDebInfo
+# SVT-AV1 的 CMakeLists.txt 第 201 行把 CMAKE_AR 硬编码成裸名 `llvm-ar`
+# （find_program 找到完整路径却不用），生成的构建脚本里就是裸名，PATH 有时解析不到。
+# 这里直接把构建脚本里的裸名换成 NDK 的绝对路径，是唯一稳定解法。
+for f in svt-build/build.ninja svt-build/CMakeFiles/rules.ninja \
+         svt-build/Makefile svt-build/CMakeFiles/SvtAv1Enc.dir/build.make; do
+  [ -f "$f" ] || continue
+  sed -i "s|llvm-ar|$TOOLCHAIN/llvm-ar|g; s|llvm-ranlib|$TOOLCHAIN/llvm-ranlib|g" "$f"
+done
+mkdir -p SVT-AV1-v2.3.0/Bin/Release SVT-AV1-v2.3.0/Bin/RelWithDebInfo \
+         svt-build/Bin/Release svt-build/Bin/RelWithDebInfo
 if ! cmake --build svt-build -j"$(nproc)"; then
   echo "=== SVT 失败，目录结构 ==="
   find SVT-AV1-v2.3.0/Bin svt-build/Bin -maxdepth 3 2>/dev/null | head -30
