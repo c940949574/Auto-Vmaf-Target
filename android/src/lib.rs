@@ -11,7 +11,7 @@ fn install_chinese_font(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "MiSans".to_owned(),
-        egui::FontData::from_static(include_bytes!("../assets/MiSans-Regular.ttf")),
+        egui::FontData::from_static(include_bytes!("../assets/MiSans-Regular.ttf")).into(),
     );
     // 放到最前：中文优先用 MiSans，其余（含 emoji）仍走默认 fallback
     for family in [
