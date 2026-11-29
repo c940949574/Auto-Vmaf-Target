@@ -1,7 +1,7 @@
 use autovmaftarget::{
-    EncoderInfo, Meta, ModelInfo, Row, SearchConfig, default_preset, detect_encoders,
-    detect_models, find_ffmpeg, global_recommendation, has_libvmaf, preset_choices, probe_video,
-    recommend_model, run_search, version_line,
+    EncoderInfo, Meta, MetricSet, ModelInfo, Row, SearchConfig, default_preset, detect_encoders,
+    detect_metrics, detect_models, find_ffmpeg, global_recommendation, has_libvmaf, preset_choices,
+    probe_video, recommend_model, run_search, version_line,
 };
 use eframe::egui;
 use std::fs::File;
@@ -17,6 +17,7 @@ enum Ev {
         ffprobe_path: PathBuf,
         ffmpeg_ver: String,
         has_vmaf: bool,
+        metrics: MetricSet,
         encoders: Vec<EncoderInfo>,
         models: Vec<ModelInfo>,
     },
@@ -50,7 +51,11 @@ struct App {
     tune: String,
     max_iter: usize,
     parallel: usize,
-    xpsnr: bool,
+    m_xpsnr: bool,
+    m_psnr: bool,
+    m_ssim: bool,
+    /// 当前 ffmpeg 实际支持的附加指标
+    metrics_avail: MetricSet,
     bitrate_min: u32,
     bitrate_max: u32,
     cancel: Arc<AtomicBool>,
@@ -122,11 +127,13 @@ impl App {
                 let has_vmaf = has_libvmaf(&ff);
                 let encoders = detect_encoders(&ff);
                 let models = detect_models(&ff);
+                let metrics = detect_metrics(&ff);
                 let _ = tx2.send(Ev::Detected {
                     ffmpeg_path: ff,
                     ffprobe_path: fp,
                     ffmpeg_ver: ver,
                     has_vmaf,
+                    metrics,
                     encoders,
                     models,
                 });
@@ -156,7 +163,10 @@ impl App {
             tune: "hq".to_string(),
             max_iter: 7,
             parallel: 0,
-            xpsnr: true,
+            m_xpsnr: true,
+            m_psnr: true,
+            m_ssim: false,
+            metrics_avail: MetricSet::NONE,
             bitrate_min: 0,
             bitrate_max: 0,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -239,7 +249,11 @@ impl App {
             bitrate_max: (self.bitrate_max > 0).then_some(self.bitrate_max),
             max_iter: self.max_iter,
             parallel: self.parallel,
-            xpsnr: self.xpsnr && autovmaftarget::has_xpsnr(&self.ffmpeg_path),
+            metrics: MetricSet {
+                xpsnr: self.m_xpsnr && self.metrics_avail.xpsnr,
+                psnr: self.m_psnr && self.metrics_avail.psnr,
+                ssim: self.m_ssim && self.metrics_avail.ssim,
+            },
             cancel: Some(self.cancel.clone()),
         };
 
@@ -309,6 +323,7 @@ impl App {
                     ffmpeg_path,
                     ffprobe_path,
                     ffmpeg_ver,
+                    metrics,
                     has_vmaf,
                     encoders,
                     models,
@@ -317,6 +332,10 @@ impl App {
                     self.ffprobe_path = ffprobe_path;
                     self.ffmpeg_ver = ffmpeg_ver;
                     self.ffmpeg_has_vmaf = has_vmaf;
+                    self.metrics_avail = metrics;
+                    self.m_xpsnr = self.m_xpsnr && metrics.xpsnr;
+                    self.m_psnr = self.m_psnr && metrics.psnr;
+                    self.m_ssim = self.m_ssim && metrics.ssim;
                     if !has_vmaf {
                         self.log.push(
                             "警告：当前 ffmpeg 构建不含 libvmaf 滤镜，VMAF 模型不可用".into(),
@@ -660,8 +679,23 @@ impl eframe::App for App {
                     });
                 });
                 ui.horizontal(|ui| {
-                    ui.checkbox(&mut self.xpsnr, "同时计算 XPSNR");
-                    ui.label("（只记录到结果与 CSV，不参与码率二分）");
+                    ui.label("附加指标");
+                    ui.add_enabled(
+                        self.metrics_avail.psnr,
+                        egui::Checkbox::new(&mut self.m_psnr, "PSNR"),
+                    )
+                    .on_disabled_hover_text("该 ffmpeg 的 libvmaf 不带 psnr 特征");
+                    ui.add_enabled(
+                        self.metrics_avail.ssim,
+                        egui::Checkbox::new(&mut self.m_ssim, "SSIM"),
+                    )
+                    .on_disabled_hover_text("该 ffmpeg 不带 ssim 滤镜");
+                    ui.add_enabled(
+                        self.metrics_avail.xpsnr,
+                        egui::Checkbox::new(&mut self.m_xpsnr, "XPSNR"),
+                    )
+                    .on_disabled_hover_text("该 ffmpeg 不带 xpsnr 滤镜");
+                    ui.label("（只记录，不参与二分；都在同一趟解码里算）");
                 });
                 ui.horizontal(|ui| {
                     ui.label("码率下限 kbps");
@@ -727,6 +761,8 @@ impl eframe::App for App {
                             ui.strong("起点");
                             ui.strong("码率 kbps");
                             ui.strong("VMAF");
+                            ui.strong("PSNR");
+                            ui.strong("SSIM");
                             ui.strong("XPSNR");
                             ui.strong("状态");
                             ui.end_row();
@@ -735,8 +771,16 @@ impl eframe::App for App {
                                 ui.label(autovmaftarget::fmt_time(r.start));
                                 ui.label(r.kbps.to_string());
                                 ui.label(format!("{:.3}", r.vmaf));
+                                match r.psnr {
+                                    Some(x) => ui.label(format!("{x:.2}")),
+                                    None => ui.weak("—"),
+                                };
+                                match r.ssim {
+                                    Some(x) => ui.label(format!("{x:.4}")),
+                                    None => ui.weak("—"),
+                                };
                                 match r.xpsnr {
-                                    Some(x) => ui.label(format!("{x:.3}")),
+                                    Some(x) => ui.label(format!("{x:.2}")),
                                     None => ui.weak("—"),
                                 };
                                 ui.label(if r.pass { "达标" } else { "未达标" });

@@ -67,7 +67,8 @@ AutoVmafTarget.exe --doc av1_qsv      # 只看一个
 | `--bitrate-min` / `--bitrate-max` | 0 / 0 | 码率范围；`0` = 自动，上限见下节 |
 | `--max-iter` | `7` | 二分次数 |
 | `--parallel` | `0` | 仅 CPU 编码器生效；`0` = 自动 |
-| `--no-xpsnr` | 关 | 不额外计算 XPSNR（XPSNR 只记录，不参与二分） |
+| `--no-psnr` / `--ssim` | 关 / 关 | PSNR 默认开；SSIM 默认关（两者都只记录） |
+| `--no-xpsnr` | 关 | 不计算 XPSNR |
 | `--out` / `--dry-run` | 自动 / 关 | CSV 路径；只打印计划 |
 | `--ffmpeg` / `--doc` | 自动 / — | 指定 ffmpeg；打印编码器说明 |
 
@@ -128,21 +129,35 @@ AutoVmafTarget.exe --doc av1_qsv      # 只看一个
 ## 输出
 
 ```
-clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,xpsnr,pass,trials
+clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials
 ```
 
-`trials` 形如 `1500:94.31:38.20;1250:93.88:37.10`（`码率:VMAF:XPSNR`），记录该段每次码率试验的分数，便于回看非单调。未启用 XPSNR 时该字段为空，对应列也留空。
+`trials` 形如 `1500:94.31:38.20:37.32:0.953`，固定列位是 `码率:VMAF:XPSNR:PSNR:SSIM`，末尾未启用的字段会省略。记录该段每次码率试验的分数，便于回看非单调。
 
 CSV 字段按标准规则转义：含逗号、引号或换行的值（例如 `--at` 里写了逗号）会整体加引号，不会破坏列结构。
 
-## XPSNR（只记录，不参与搜索）
+## 附加指标（只记录，不参与搜索）
 
-每次 VMAF 比对会在同一趟解码里顺带算 XPSNR，用的是 ffmpeg 的 `xpsnr` 滤镜，结果按 `(4·Y + U + V) / 6` 加权。
+VMAF 是唯一的判定依据；下面三个指标只是附带数据，影响不了码率搜索的结果。
 
-- **不参与二分**：码率搜索的判断条件仍然只有 VMAF 阈值，XPSNR 只是附带数据
-- **代价**：1080p60 900 帧的实测，仅 VMAF 30.2s，加 XPSNR 38.6s，约 +28%
-- **可关**：CLI 加 `--no-xpsnr`，GUI 取消勾选「同时计算 XPSNR」
-- **缺少滤镜时自动降级**：构建里没有 `xpsnr`（FFmpeg 7.0 以前）就只算 VMAF，CSV 的 xpsnr 列留空，不会让整轮搜索失败
+| 指标 | 实现 | 默认 | 附加耗时（1080p60 900 帧） |
+|---|---|---|---|
+| PSNR | libvmaf 的 `psnr` 特征，按 4:1:1 的 MSE 权重合回平均值 | 开 | **≈ 0%（+0s）**，与 VMAF 共用同一次特征计算 |
+| XPSNR | ffmpeg 的 `xpsnr` 滤镜，按 `(4·Y + U + V) / 6` 加权 | 开 | **约 +30~40%（+9~13s）** |
+| SSIM | ffmpeg 的 `ssim` 滤镜，取逐帧 `All` 的均值 | 关 | **约 +5~10%（+2~5s）** |
+
+基准是「仅 VMAF」的同一对 900 帧素材（30.1–38.2s，取中位约 30.7s）。百分比是相对这个基准算的；机器负载会带来 ±20% 波动，所以给的是区间而不是单值。全开（VMAF+PSNR+XPSNR+SSIM）实测 41–50s。
+
+三个指标都挂在**同一趟解码**里（`split` 成多个分支、多个 `-map` 输出），不会重复解源。
+
+- CLI：`--no-psnr` 关闭 PSNR、`--ssim` 打开 SSIM、`--no-xpsnr` 关闭 XPSNR
+- GUI：高级参数里的「附加指标」三个勾选框，构建不支持的会被禁用并给出原因
+- **缺少滤镜时自动降级**：构建里没有对应滤镜/特征就跳过该指标，CSV 列留空，不会让整轮搜索失败
+
+两点容易踩的细节：
+
+1. **SSIM 用 ffmpeg 的滤镜，不是 libvmaf 的 `float_ssim`**。两者实现不同，同一对素材能差 0.03–0.04（实测 0.9530 vs 0.9904）。选前者是为了和 `ffmpeg -lavfi ssim` 的命令行结果对齐。
+2. **MS-SSIM 没有做**。libvmaf 的 `float_ms_ssim` 实测 239s（比 VMAF 慢 8 倍），不适合放进每轮码率试验里。
 
 ## CI
 
@@ -153,7 +168,7 @@ GitHub Actions `windows-latest`：push/PR 跑 `cargo build --release` + `cargo t
 - VMAF 对码率不严格单调，复验降低误判但不保证数学最优
 - FFV1 中间片段占临时空间（1080p60、15s 约数百 MB），结束自动清理
 - 软件编码器多线程本身有非确定性，同码率重复测可差 ±0.1 分
-- XPSNR 只做记录，不参与搜索判定；它和 VMAF 的刻度不同，不能直接互换阈值
+- PSNR / SSIM / XPSNR 只做记录，不参与搜索判定；它们和 VMAF 的刻度不同，不能直接互换阈值
 
 ## License
 

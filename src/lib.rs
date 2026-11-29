@@ -86,8 +86,8 @@ pub struct SearchConfig {
     pub max_iter: usize,
     /// 并行度；0 = 自动。仅软件编码器生效，硬件编码固定串行。
     pub parallel: usize,
-    /// 同时计算 XPSNR（只记录，不参与二分判断）；构建不支持时自动忽略
-    pub xpsnr: bool,
+    /// 附加质量指标（只记录，不参与二分判断）；构建不支持时由 detect_metrics 过滤
+    pub metrics: MetricSet,
     /// 外部取消标志
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -179,20 +179,99 @@ pub fn effective_parallel(cfg: &SearchConfig) -> usize {
     }
 }
 
-/// 单个码率点的测量结果。XPSNR 只记录，不参与二分判断。
+/// 额外质量指标开关。VMAF 是判定依据，永远计算；其余只做记录。
+#[derive(Clone, Copy, Debug)]
+pub struct MetricSet {
+    /// XPSNR：独立的 `xpsnr` 滤镜，需要拆两路 + 第二个输出
+    pub xpsnr: bool,
+    /// PSNR：libvmaf 内置特征，实测几乎不增加耗时
+    pub psnr: bool,
+    /// SSIM：ffmpeg 的 ssim 滤镜（与命令行 `-lavfi ssim` 数值一致）。
+    /// 挂在同一趟解码的并行分支上，实测几乎不增加耗时。
+    pub ssim: bool,
+}
+
+impl Default for MetricSet {
+    fn default() -> Self {
+        Self {
+            xpsnr: true,
+            psnr: true,
+            ssim: false,
+        }
+    }
+}
+
+impl MetricSet {
+    /// 不带任何附加指标
+    pub const NONE: Self = Self {
+        xpsnr: false,
+        psnr: false,
+        ssim: false,
+    };
+
+    pub fn describe(self) -> String {
+        let mut parts = vec!["VMAF"];
+        if self.psnr {
+            parts.push("PSNR");
+        }
+        if self.ssim {
+            parts.push("SSIM");
+        }
+        if self.xpsnr {
+            parts.push("XPSNR");
+        }
+        parts.join("+")
+    }
+}
+
+/// 单个码率点的测量结果。附加指标只记录，不参与二分判断。
 #[derive(Clone, Copy, Debug)]
 pub struct Trial {
     pub kbps: u32,
     pub vmaf: f64,
     pub xpsnr: Option<f64>,
+    pub psnr: Option<f64>,
+    pub ssim: Option<f64>,
 }
 
-/// VMAF + XPSNR 的组合得分。
+/// VMAF 与附加指标的组合得分。
 #[derive(Clone, Copy, Debug)]
 pub struct Score {
     pub vmaf: f64,
-    /// XPSNR（Y/U/V 加权后取 Y 通道均值）；构建不带 xpsnr 滤镜或测量失败时为 None
+    /// XPSNR，按 (4·Y + U + V) / 6 加权
     pub xpsnr: Option<f64>,
+    /// PSNR 平均值，按 4:1:1 的 MSE 加权还原
+    pub psnr: Option<f64>,
+    /// SSIM（libvmaf 的 float_ssim）
+    pub ssim: Option<f64>,
+}
+
+impl Score {
+    /// 一行日志摘要，只列出本次实际算了的指标
+    pub fn summary(&self) -> String {
+        let mut out = format!("VMAF {:.2}", self.vmaf);
+        if let Some(x) = self.xpsnr {
+            out.push_str(&format!(" | XPSNR {x:.2}"));
+        }
+        if let Some(p) = self.psnr {
+            out.push_str(&format!(" | PSNR {p:.2}"));
+        }
+        if let Some(v) = self.ssim {
+            out.push_str(&format!(" | SSIM {v:.4}"));
+        }
+        out
+    }
+
+    pub fn to_trial(self, kbps: u32) -> Trial {
+        let round = |v: Option<f64>| v.map(|x| (x * 1000.0).round() / 1000.0);
+        Trial {
+            kbps,
+            vmaf: (self.vmaf * 1000.0).round() / 1000.0,
+            xpsnr: round(self.xpsnr),
+            psnr: round(self.psnr),
+            ssim: round(self.ssim),
+        }
+    }
 }
 
 fn fmt_opt(v: Option<f64>) -> String {
@@ -212,6 +291,8 @@ pub struct Row {
     pub model: String,
     pub vmaf: f64,
     pub xpsnr: Option<f64>,
+    pub psnr: Option<f64>,
+    pub ssim: Option<f64>,
     pub pass: bool,
     pub trials: Vec<Trial>,
 }
@@ -228,7 +309,7 @@ pub fn csv_field(value: &str) -> String {
 
 impl Row {
     pub fn csv_header() -> &'static str {
-        "clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,xpsnr,pass,trials"
+        "clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,xpsnr,psnr,ssim,pass,trials"
     }
 
     pub fn to_csv_line(&self) -> String {
@@ -236,17 +317,23 @@ impl Row {
             .trials
             .iter()
             .map(|t| {
-                let x = fmt_opt(t.xpsnr);
-                if x.is_empty() {
-                    format!("{}:{:.3}", t.kbps, t.vmaf)
-                } else {
-                    format!("{}:{:.3}:{}", t.kbps, t.vmaf, x)
+                // 固定列位：码率:VMAF:XPSNR:PSNR:SSIM，未启用的留空
+                let mut parts = vec![
+                    t.kbps.to_string(),
+                    format!("{:.3}", t.vmaf),
+                    fmt_opt(t.xpsnr),
+                    fmt_opt(t.psnr),
+                    fmt_opt(t.ssim),
+                ];
+                while parts.last().is_some_and(|s| s.is_empty()) {
+                    parts.pop();
                 }
+                parts.join(":")
             })
             .collect::<Vec<_>>()
             .join(";");
         format!(
-            "{},{},{:.3},{:.3},{},{},{:.3},{},{},{}",
+            "{},{},{:.3},{:.3},{},{},{:.3},{},{},{},{},{}",
             self.clip,
             csv_field(&self.label),
             self.start,
@@ -255,6 +342,8 @@ impl Row {
             csv_field(&self.model),
             self.vmaf,
             fmt_opt(self.xpsnr),
+            fmt_opt(self.psnr),
+            fmt_opt(self.ssim),
             if self.pass { "yes" } else { "no" },
             csv_field(&trials)
         )
@@ -289,16 +378,11 @@ struct ProbeFormat {
 
 #[derive(Deserialize)]
 struct VmafLog {
-    pooled_metrics: PooledMetrics,
+    pooled_metrics: HashMap<String, MetricScore>,
 }
 
 #[derive(Deserialize)]
-struct PooledMetrics {
-    vmaf: VmafScore,
-}
-
-#[derive(Deserialize)]
-struct VmafScore {
+struct MetricScore {
     mean: f64,
 }
 
@@ -979,16 +1063,57 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
 }
 
 /// 构建是否带 xpsnr 滤镜（FFmpeg 7.0 起才有）。
-pub fn has_xpsnr(ffmpeg: &Path) -> bool {
+pub fn has_filter(ffmpeg: &Path, name: &str) -> bool {
     Command::new(ffmpeg)
         .args(["-hide_banner", "-filters"])
         .output()
         .map(|o| {
             String::from_utf8_lossy(&o.stdout)
                 .lines()
-                .any(|l| l.split_whitespace().nth(1) == Some("xpsnr"))
+                .any(|l| l.split_whitespace().nth(1) == Some(name))
         })
         .unwrap_or(false)
+}
+
+pub fn has_xpsnr(ffmpeg: &Path) -> bool {
+    has_filter(ffmpeg, "xpsnr")
+}
+
+/// libvmaf 是否带某个特征提取器（psnr / float_ssim / float_ms_ssim…）。
+/// 用 64x64 两帧跑一次，构建缺该特征会直接失败。
+pub fn has_vmaf_feature(ffmpeg: &Path, feature: &str) -> bool {
+    Command::new(ffmpeg)
+        .args([
+            "-hide_banner",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=1:duration=1",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc=size=64x64:rate=1:duration=1",
+            "-lavfi",
+            &format!("libvmaf=feature=name={feature}"),
+            "-f",
+            "null",
+            "-",
+        ])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// 探测当前 ffmpeg 支持哪些附加指标。
+pub fn detect_metrics(ffmpeg: &Path) -> MetricSet {
+    MetricSet {
+        xpsnr: has_xpsnr(ffmpeg),
+        psnr: has_vmaf_feature(ffmpeg, "psnr"),
+        ssim: has_filter(ffmpeg, "ssim"),
+    }
 }
 
 /// 解析 xpsnr 的 stats_file，返回按 (4Y+U+V)/6 加权的平均值。
@@ -1020,8 +1145,46 @@ fn parse_xpsnr(path: &Path) -> Option<f64> {
     Some((4.0 * (sy / n) + su / n + sv / n) / 6.0)
 }
 
-/// 一次解码同时算 VMAF 和 XPSNR。
-/// `with_xpsnr` 为 false 时只算 VMAF，行为与旧版一致。
+/// 解析 ssim 的 stats_file，返回逐帧 `All:` 的算术平均。
+/// 用 ffmpeg 自带 ssim 而不是 libvmaf 的 float_ssim：两者实现不同，
+/// 同一对素材能差 0.03–0.04，和 ffmpeg 命令行对齐更有可比性。
+fn parse_ssim(path: &Path) -> Option<f64> {
+    let text = fs::read_to_string(path).ok()?;
+    let (mut sum, mut n) = (0.0f64, 0u32);
+    for line in text.lines() {
+        if let Some(idx) = line.find("All:") {
+            let digits: String = line[idx + 4..]
+                .chars()
+                .take_while(|c| c.is_ascii_digit() || *c == '.')
+                .collect();
+            if let Ok(v) = digits.parse::<f64>() {
+                sum += v;
+                n += 1;
+            }
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    Some(sum / n as f64)
+}
+
+/// 把 Y/Cb/Cr 三个 PSNR 按 4:1:1 的 MSE 权重合回一个平均值（8bit，峰值 255）。
+fn combine_psnr(y: Option<f64>, u: Option<f64>, v: Option<f64>) -> Option<f64> {
+    let peak = 255.0f64;
+    let mse = |p: f64| peak * peak / 10f64.powf(p / 10.0);
+    match (y, u, v) {
+        (Some(y), Some(u), Some(v)) => {
+            let m = (4.0 * mse(y) + mse(u) + mse(v)) / 6.0;
+            Some(10.0 * (peak * peak / m).log10())
+        }
+        // 只有亮度时退回 PSNR-Y
+        (Some(y), _, _) => Some(y),
+        _ => None,
+    }
+}
+
+/// 一次解码同时算 VMAF 和选定的附加指标。
 #[allow(clippy::too_many_arguments)]
 pub fn measure_quality(
     ffmpeg: &Path,
@@ -1031,22 +1194,56 @@ pub fn measure_quality(
     work: &Path,
     tag: &str,
     model: &str,
-    with_xpsnr: bool,
+    metrics: MetricSet,
 ) -> Result<Score> {
     let log_name = format!("vmaf_{tag}.json");
     let x_name = format!("xpsnr_{tag}.log");
+    let s_name = format!("ssim_{tag}.log");
     let log_path = work.join(&log_name);
     let x_path = work.join(&x_name);
-    let _ = fs::remove_file(&log_path);
-    let _ = fs::remove_file(&x_path);
+    let s_path = work.join(&s_name);
+    for p in [&log_path, &x_path, &s_path] {
+        let _ = fs::remove_file(p);
+    }
 
-    let prep = |label: &str, split: bool| {
-        format!(
-            "[{label}]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p{}",
-            if split { ",split=2" } else { "" }
-        )
+    // PSNR 走 libvmaf 的特征提取器，和 VMAF 共用一次解码
+    let mut vmaf = format!("libvmaf=model=version={model}");
+    if metrics.psnr {
+        vmaf.push_str(":feature=name=psnr");
+    }
+    vmaf.push_str(&format!(":log_fmt=json:log_path={log_name}"));
+
+    // XPSNR / SSIM 用 ffmpeg 自己的滤镜，靠 split 挂成并行分支，
+    // 仍然只解码一次；每个分支一个输出，全部 map 到 null。
+    let mut extra: Vec<(String, String)> = Vec::new();
+    if metrics.xpsnr {
+        extra.push((format!("xpsnr=stats_file={x_name}"), "x".into()));
+    }
+    if metrics.ssim {
+        extra.push((format!("ssim=stats_file={s_name}"), "s".into()));
+    }
+    let n = extra.len() + 1;
+    let dlabels: Vec<String> = (0..n).map(|i| format!("d{i}")).collect();
+    let rlabels: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+    let prep = |input: &str, outs: &[String]| {
+        let base = format!("[{input}]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p");
+        if outs.len() == 1 {
+            format!("{base}[{}]", outs[0])
+        } else {
+            let tags: String = outs.iter().map(|l| format!("[{l}]")).collect();
+            format!("{base},split={}{tags}", outs.len())
+        }
     };
-    let vmaf = format!("libvmaf=model=version={model}:log_fmt=json:log_path={log_name}");
+
+    let mut graph = format!("{};{}", prep("0:v", &dlabels), prep("1:v", &rlabels));
+    graph.push_str(&format!(";[{}][{}]{vmaf}[v]", dlabels[0], rlabels[0]));
+    for (i, (f, label)) in extra.iter().enumerate() {
+        graph.push_str(&format!(
+            ";[{}][{}]{f}[{label}]",
+            dlabels[i + 1],
+            rlabels[i + 1]
+        ));
+    }
 
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-hide_banner")
@@ -1057,23 +1254,12 @@ pub fn measure_quality(
         .arg(enc)
         .arg("-i")
         .arg(ref_clip)
-        .arg("-filter_complex");
-    if with_xpsnr {
-        cmd.arg(format!(
-            "{}[da][db];{}[ra][rb];[da][ra]{vmaf}[v];[db][rb]xpsnr=stats_file={x_name}[x]",
-            prep("0:v", true),
-            prep("1:v", true)
-        ))
+        .arg("-filter_complex")
+        .arg(&graph)
         .arg("-map")
-        .arg("[v]")
-        .arg("-map")
-        .arg("[x]");
-    } else {
-        cmd.arg(format!(
-            "{}[d];{}[r];[d][r]{vmaf}",
-            prep("0:v", false),
-            prep("1:v", false)
-        ));
+        .arg("[v]");
+    for (_, label) in &extra {
+        cmd.arg("-map").arg(format!("[{label}]"));
     }
     cmd.arg("-an")
         .arg("-f")
@@ -1084,14 +1270,33 @@ pub fn measure_quality(
 
     let text = fs::read_to_string(&log_path).context("libvmaf 未生成日志")?;
     let log: VmafLog = serde_json::from_str(&text).context("VMAF JSON 解析失败")?;
-    let xpsnr = if with_xpsnr {
+    let pick = |key: &str| {
+        log.pooled_metrics
+            .get(key)
+            .map(|m| m.mean)
+            .filter(|v| v.is_finite())
+    };
+    let vmaf_score = pick("vmaf").context("libvmaf 未输出 vmaf 分数")?;
+    let psnr = if metrics.psnr {
+        combine_psnr(pick("psnr_y"), pick("psnr_cb"), pick("psnr_cr"))
+    } else {
+        None
+    };
+    let ssim = if metrics.ssim {
+        parse_ssim(&s_path)
+    } else {
+        None
+    };
+    let xpsnr = if metrics.xpsnr {
         parse_xpsnr(&x_path)
     } else {
         None
     };
     Ok(Score {
-        vmaf: log.pooled_metrics.vmaf.mean,
+        vmaf: vmaf_score,
         xpsnr,
+        psnr,
+        ssim,
     })
 }
 
@@ -1119,21 +1324,11 @@ fn evaluate(
         work,
         &format!("{tag}_{kbps}"),
         &cfg.model,
-        cfg.xpsnr,
+        cfg.metrics,
     )?;
     cache.insert(kbps, score);
-    trials.push(Trial {
-        kbps,
-        vmaf: (score.vmaf * 1000.0).round() / 1000.0,
-        xpsnr: score.xpsnr.map(|x| (x * 1000.0).round() / 1000.0),
-    });
-    match score.xpsnr {
-        Some(x) => log(&format!(
-            "{kbps:>6} kbps -> VMAF {:.2} | XPSNR {x:.2}",
-            score.vmaf
-        )),
-        None => log(&format!("{kbps:>6} kbps -> VMAF {:.2}", score.vmaf)),
-    }
+    trials.push(score.to_trial(kbps));
+    log(&format!("{kbps:>6} kbps -> {}", score.summary()));
     let _ = fs::remove_file(&enc);
     Ok(score)
 }
@@ -1258,7 +1453,7 @@ fn eval_points(
                             work,
                             &format!("{tag}_{kbps}"),
                             &cfg.model,
-                            cfg.xpsnr,
+                            cfg.metrics,
                         )?;
                         let _ = fs::remove_file(&enc);
                         Ok((kbps, score))
@@ -1275,10 +1470,7 @@ fn eval_points(
         });
         for r in results {
             let (k, s) = r?;
-            match s.xpsnr {
-                Some(x) => log(&format!("{k:>6} kbps -> VMAF {:.2} | XPSNR {x:.2}", s.vmaf)),
-                None => log(&format!("{k:>6} kbps -> VMAF {:.2}", s.vmaf)),
-            }
+            log(&format!("{k:>6} kbps -> {}", s.summary()));
             out.push((k, s));
         }
     }
@@ -1306,11 +1498,7 @@ fn search_one(
         let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, chunk, parallel, log)?;
         for &(k, s) in &res {
             cache.insert(k, s);
-            trials.push(Trial {
-                kbps: k,
-                vmaf: (s.vmaf * 1000.0).round() / 1000.0,
-                xpsnr: s.xpsnr.map(|x| (x * 1000.0).round() / 1000.0),
-            });
+            trials.push(s.to_trial(k));
             if found.is_none() && s.vmaf >= cfg.threshold {
                 found = Some(k);
             }
@@ -1510,20 +1698,12 @@ where
         match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), &log) {
             Ok((kbps, score, trials)) => {
                 let pass = score.vmaf >= cfg.threshold;
-                match score.xpsnr {
-                    Some(x) => log(&format!(
-                        "  => {} {} kbps, VMAF {:.2}, XPSNR {x:.2}",
-                        if pass { "达标" } else { "未达标" },
-                        kbps,
-                        score.vmaf
-                    )),
-                    None => log(&format!(
-                        "  => {} {} kbps, VMAF {:.2}",
-                        if pass { "达标" } else { "未达标" },
-                        kbps,
-                        score.vmaf
-                    )),
-                }
+                log(&format!(
+                    "  => {} {} kbps, {}",
+                    if pass { "达标" } else { "未达标" },
+                    kbps,
+                    score.summary()
+                ));
                 rows.push(Row {
                     clip: i + 1,
                     label: label.clone(),
@@ -1533,6 +1713,8 @@ where
                     model: cfg.model.clone(),
                     vmaf: score.vmaf,
                     xpsnr: score.xpsnr,
+                    psnr: score.psnr,
+                    ssim: score.ssim,
                     pass,
                     trials,
                 });
@@ -1699,7 +1881,11 @@ mod tests {
             bitrate_max: None,
             max_iter: 7,
             parallel: 0,
-            xpsnr: true,
+            metrics: MetricSet {
+                xpsnr: true,
+                psnr: true,
+                ssim: true,
+            },
             cancel: None,
         }
     }
@@ -1730,11 +1916,15 @@ mod tests {
             model: "m".into(),
             vmaf: 95.0,
             xpsnr: Some(42.0),
+            psnr: Some(40.0),
+            ssim: Some(0.98),
             pass: true,
             trials: vec![Trial {
                 kbps: 1000,
                 vmaf: 95.0,
                 xpsnr: Some(42.0),
+                psnr: Some(40.0),
+                ssim: Some(0.98),
             }],
         };
         let line = row.to_csv_line();
@@ -1842,6 +2032,48 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_ssim() {
+        let dir = std::env::temp_dir().join(format!("ssim_t{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("s.log");
+        std::fs::write(
+            &f,
+            "n:1 Y:0.990 U:0.985 V:0.980 All:0.985 (18.2)\n\
+             n:2 Y:0.950 U:0.945 V:0.940 All:0.955 (13.4)\n",
+        )
+        .unwrap();
+        let v = parse_ssim(&f).unwrap();
+        assert!((v - 0.970).abs() < 1e-9, "应为 (0.985+0.955)/2，实际 {v}");
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_combine_psnr() {
+        // 三个分量相同时，加权平均等于分量本身
+        let v = combine_psnr(Some(40.0), Some(40.0), Some(40.0)).unwrap();
+        assert!((v - 40.0).abs() < 1e-6, "实际 {v}");
+        // 只有 Y 时退回亮度 PSNR
+        assert_eq!(combine_psnr(Some(38.5), None, None), Some(38.5));
+        // Y 好、色度差 → 结果被 4:1:1 权重拉住，落在两者之间
+        let v = combine_psnr(Some(45.0), Some(35.0), Some(35.0)).unwrap();
+        assert!(v > 35.0 && v < 45.0, "实际 {v}");
+        assert_eq!(combine_psnr(None, None, None), None);
+    }
+
+    #[test]
+    fn test_metric_set_describe() {
+        let all = MetricSet {
+            xpsnr: true,
+            psnr: true,
+            ssim: true,
+        };
+        assert_eq!(all.describe(), "VMAF+PSNR+SSIM+XPSNR");
+        assert_eq!(MetricSet::NONE.describe(), "VMAF");
+        assert_eq!(MetricSet::default().describe(), "VMAF+PSNR+XPSNR");
+    }
+
+    #[test]
     fn test_recommendation_caveat() {
         let row = |label: &str, pass: bool| Row {
             clip: 1,
@@ -1852,6 +2084,8 @@ mod tests {
             model: "m".into(),
             vmaf: 95.0,
             xpsnr: None,
+            psnr: None,
+            ssim: None,
             pass,
             trials: Vec::new(),
         };

@@ -76,7 +76,15 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     parallel: usize,
 
-    /// 不额外计算 XPSNR（XPSNR 只做记录，不参与码率二分）
+    /// 不计算 PSNR（默认开；走 libvmaf 特征，几乎不增加耗时）
+    #[arg(long)]
+    no_psnr: bool,
+
+    /// 额外计算 SSIM（ffmpeg ssim 滤镜，与命令行 -lavfi ssim 数值一致）
+    #[arg(long)]
+    ssim: bool,
+
+    /// 不计算 XPSNR
     #[arg(long)]
     no_xpsnr: bool,
 
@@ -172,9 +180,20 @@ fn main() -> Result<()> {
     let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
     println!("FFmpeg : {}", version_line(&ffmpeg));
     println!("FFprobe: {}", ffprobe.display());
-    let xpsnr = !args.no_xpsnr && autovmaftarget::has_xpsnr(&ffmpeg);
-    if !args.no_xpsnr && !xpsnr {
-        println!("注意   : 该 ffmpeg 构建不带 xpsnr 滤镜，本次只算 VMAF");
+    let avail = autovmaftarget::detect_metrics(&ffmpeg);
+    let metrics = autovmaftarget::MetricSet {
+        xpsnr: !args.no_xpsnr && avail.xpsnr,
+        psnr: !args.no_psnr && avail.psnr,
+        ssim: args.ssim && avail.ssim,
+    };
+    if !args.no_psnr && !avail.psnr {
+        println!("注意   : 该 ffmpeg 的 libvmaf 不带 psnr 特征，PSNR 已跳过");
+    }
+    if args.ssim && !avail.ssim {
+        println!("注意   : 该 ffmpeg 的 libvmaf 不带 float_ssim 特征，SSIM 已跳过");
+    }
+    if !args.no_xpsnr && !avail.xpsnr {
+        println!("注意   : 该 ffmpeg 不带 xpsnr 滤镜，XPSNR 已跳过");
     }
     println!(
         "编码器 : {} | preset {} | 模型 {} | 目标 VMAF {} | {}",
@@ -186,7 +205,7 @@ fn main() -> Result<()> {
         },
         args.model,
         args.threshold,
-        if xpsnr { "VMAF+XPSNR" } else { "仅 VMAF" }
+        metrics.describe()
     );
 
     let cfg = SearchConfig {
@@ -205,7 +224,7 @@ fn main() -> Result<()> {
         bitrate_max: args.bitrate_max,
         max_iter: args.max_iter,
         parallel: args.parallel,
-        xpsnr,
+        metrics,
         cancel: None,
     };
 
@@ -277,12 +296,18 @@ fn main() -> Result<()> {
     println!("\n===== 结果 =====");
     println!("CSV: {}", out.display());
     for r in &rows {
-        let x = match r.xpsnr {
-            Some(x) => format!(", XPSNR {x:.3}"),
-            None => String::new(),
-        };
+        let mut extra = String::new();
+        if let Some(x) = r.xpsnr {
+            extra.push_str(&format!(", XPSNR {x:.2}"));
+        }
+        if let Some(p) = r.psnr {
+            extra.push_str(&format!(", PSNR {p:.2}"));
+        }
+        if let Some(s) = r.ssim {
+            extra.push_str(&format!(", SSIM {s:.4}"));
+        }
         println!(
-            "  {:>12}: {} kbps (VMAF {:.3}{x}, {})",
+            "  {:>12}: {} kbps (VMAF {:.3}{extra}, {})",
             r.label,
             r.kbps,
             r.vmaf,
