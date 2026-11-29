@@ -1,4 +1,4 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
@@ -86,8 +86,55 @@ pub struct SearchConfig {
     pub max_iter: usize,
     /// 并行度；0 = 自动。仅软件编码器生效，硬件编码固定串行。
     pub parallel: usize,
+    /// 同时计算 XPSNR（只记录，不参与二分判断）；构建不支持时自动忽略
+    pub xpsnr: bool,
     /// 外部取消标志
     pub cancel: Option<Arc<AtomicBool>>,
+}
+
+impl SearchConfig {
+    /// 参数边界校验。CLI 没有 GUI 的控件约束，越界值必须在这里拦下，
+    /// 否则会退化成「静默降精度」或拖到 ffmpeg 才报一句看不懂的错。
+    pub fn validate(&self) -> Result<()> {
+        if !self.clip.is_finite() || self.clip < 1.0 {
+            bail!("片段长度必须是 ≥1 的有限秒数（当前 {}）", self.clip);
+        }
+        if !self.threshold.is_finite() || !(0.0..=100.0).contains(&self.threshold) {
+            bail!("VMAF 阈值必须落在 0–100（当前 {}）", self.threshold);
+        }
+        if self.max_iter == 0 {
+            bail!("--max-iter 至少为 1；0 会让搜索退化成只做粗扫");
+        }
+        if self.codec.trim().is_empty() {
+            bail!("编码器名不能为空");
+        }
+        if self.model.trim().is_empty() {
+            bail!("VMAF 模型名不能为空");
+        }
+        match (self.bitrate_min, self.bitrate_max) {
+            (Some(0), _) => bail!("码率下限不能为 0"),
+            (_, Some(0)) => bail!("码率上限不能为 0；想用自动上限（原片 75%）就不要传这个参数"),
+            (Some(min), Some(max)) if min > max => {
+                bail!("码率下限 {min} kbps 高于上限 {max} kbps")
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+}
+
+/// 采样计划：要测哪些片段、每段从哪秒开始。
+pub struct SamplingPlan {
+    pub times: Vec<(String, f64)>,
+    /// 被剔除的片段及原因，供调用方打日志
+    pub skipped: Vec<String>,
+}
+
+/// 码率搜索计划，dry-run 与真实运行共用，保证两边看到的是同一份计划。
+pub struct RatePlan {
+    pub rates: Vec<u32>,
+    pub cap: u32,
+    pub floor: u32,
 }
 
 #[derive(Debug)]
@@ -132,6 +179,29 @@ pub fn effective_parallel(cfg: &SearchConfig) -> usize {
     }
 }
 
+/// 单个码率点的测量结果。XPSNR 只记录，不参与二分判断。
+#[derive(Clone, Copy, Debug)]
+pub struct Trial {
+    pub kbps: u32,
+    pub vmaf: f64,
+    pub xpsnr: Option<f64>,
+}
+
+/// VMAF + XPSNR 的组合得分。
+#[derive(Clone, Copy, Debug)]
+pub struct Score {
+    pub vmaf: f64,
+    /// XPSNR（Y/U/V 加权后取 Y 通道均值）；构建不带 xpsnr 滤镜或测量失败时为 None
+    pub xpsnr: Option<f64>,
+}
+
+fn fmt_opt(v: Option<f64>) -> String {
+    match v {
+        Some(x) if x.is_finite() => format!("{x:.3}"),
+        _ => String::new(),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Row {
     pub clip: usize,
@@ -141,33 +211,52 @@ pub struct Row {
     pub kbps: u32,
     pub model: String,
     pub vmaf: f64,
+    pub xpsnr: Option<f64>,
     pub pass: bool,
-    pub trials: Vec<(u32, f64)>,
+    pub trials: Vec<Trial>,
+}
+
+/// CSV 字段转义：含逗号、引号、换行时加引号并把内部引号翻倍。
+/// `--at` 的标签是用户原样输入，不转义会直接把列结构搞乱。
+pub fn csv_field(value: &str) -> String {
+    if value.contains([',', '"', '\n', '\r']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
 }
 
 impl Row {
     pub fn csv_header() -> &'static str {
-        "clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,pass,trials"
+        "clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,xpsnr,pass,trials"
     }
 
     pub fn to_csv_line(&self) -> String {
         let trials = self
             .trials
             .iter()
-            .map(|(k, v)| format!("{k}:{v:.3}"))
+            .map(|t| {
+                let x = fmt_opt(t.xpsnr);
+                if x.is_empty() {
+                    format!("{}:{:.3}", t.kbps, t.vmaf)
+                } else {
+                    format!("{}:{:.3}:{}", t.kbps, t.vmaf, x)
+                }
+            })
             .collect::<Vec<_>>()
             .join(";");
         format!(
-            "{},{},{:.3},{:.3},{},{},{:.3},{},{}",
+            "{},{},{:.3},{:.3},{},{},{:.3},{},{},{}",
             self.clip,
-            self.label,
+            csv_field(&self.label),
             self.start,
             self.end,
             self.kbps,
-            self.model,
+            csv_field(&self.model),
             self.vmaf,
+            fmt_opt(self.xpsnr),
             if self.pass { "yes" } else { "no" },
-            trials
+            csv_field(&trials)
         )
     }
 }
@@ -239,11 +328,7 @@ fn parse_ratio(s: &str) -> Option<f64> {
     let mut it = s.split('/');
     let a: f64 = it.next()?.parse().ok()?;
     let b: f64 = it.next()?.parse().ok()?;
-    if b == 0.0 {
-        None
-    } else {
-        Some(a / b)
-    }
+    if b == 0.0 { None } else { Some(a / b) }
 }
 
 pub fn fmt_time(sec: f64) -> String {
@@ -272,7 +357,25 @@ pub fn coarse_rates(width: u32, height: u32) -> Vec<u32> {
 pub fn auto_cap_kbps(meta: &Meta) -> u32 {
     match meta.bitrate_kbps {
         Some(b) => ((b as u64 * 75) / 100).max(100) as u32,
-        None => *coarse_rates(meta.width, meta.height).last().unwrap_or(&9600),
+        None => *coarse_rates(meta.width, meta.height)
+            .last()
+            .unwrap_or(&9600),
+    }
+}
+
+/// 码率来源的一句话说明，CLI 运行横幅和 dry-run 共用。
+pub fn bitrate_source_note(meta: &Meta, cap_override: Option<u32>) -> String {
+    match (meta.bitrate_kbps, cap_override) {
+        (Some(src_br), None) => format!(
+            "原片码率约 {src_br} kbps，自动上限取其 75% = {} kbps（--bitrate-max 可覆盖）",
+            auto_cap_kbps(meta)
+        ),
+        (None, None) => format!(
+            "未能探测原片码率，自动上限退回分辨率阶梯最高档 {} kbps",
+            auto_cap_kbps(meta)
+        ),
+        (Some(src_br), Some(cap)) => format!("原片码率约 {src_br} kbps，手动上限 {cap} kbps"),
+        (None, Some(cap)) => format!("未能探测原片码率，手动上限 {cap} kbps"),
     }
 }
 
@@ -319,9 +422,7 @@ pub fn encoder_label(name: &str) -> String {
 }
 
 pub fn is_hw_encoder(name: &str) -> bool {
-    HW_CODECS
-        .iter()
-        .any(|c| name.starts_with(&format!("{c}_")))
+    HW_CODECS.iter().any(|c| name.starts_with(&format!("{c}_")))
         && HW_BACKENDS.iter().any(|b| name.ends_with(b))
 }
 
@@ -372,10 +473,19 @@ pub fn preset_choices(codec: &str) -> &'static [&'static str] {
         ],
         c if c.ends_with("amf") => &["speed", "balanced", "quality"],
         "libx264" | "libx265" => &[
-            "ultrafast", "superfast", "veryfast", "faster", "fast", "medium", "slow", "slower",
+            "ultrafast",
+            "superfast",
+            "veryfast",
+            "faster",
+            "fast",
+            "medium",
+            "slow",
+            "slower",
             "veryslow",
         ],
-        "libsvtav1" => &["0", "2", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13"],
+        "libsvtav1" => &[
+            "0", "2", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13",
+        ],
         "libaom-av1" => &["0", "1", "2", "3", "4", "5", "6", "7", "8"],
         "librav1e" => &["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10"],
         "libvpx-vp9" => &["0", "1", "2", "3", "4", "5", "6", "7", "8"],
@@ -397,7 +507,11 @@ pub fn tuning_args(codec: &str, preset: &str, tune: &str) -> Vec<String> {
     }
     let mut v: Vec<String> = Vec::new();
     if codec.ends_with("nvenc") {
-        let t = if tune.trim().is_empty() { "hq" } else { tune.trim() };
+        let t = if tune.trim().is_empty() {
+            "hq"
+        } else {
+            tune.trim()
+        };
         v.extend(["-preset".to_string(), p.to_string()]);
         v.extend(["-tune".to_string(), t.to_string()]);
         v.extend(["-rc".to_string(), "vbr".to_string()]);
@@ -418,6 +532,20 @@ pub fn tuning_args(codec: &str, preset: &str, tune: &str) -> Vec<String> {
         ]);
     } else if !preset_choices(codec).is_empty() {
         v.extend(["-preset".to_string(), p.to_string()]);
+    }
+    v
+}
+
+/// 码控参数。
+///
+/// `libsvtav1` 的 VBR 模式不接受 `-maxrate`，一给就报
+/// `Max Bitrate only supported with CRF mode` 并拒绝打开编码器；
+/// 只给目标码率时 ffmpeg 会自动进 VBR（日志里是 `BRC mode: VBR / <kbps>`）。
+pub fn rate_control_args(codec: &str, kbps: u32) -> Vec<String> {
+    let mut v = vec!["-b:v".to_string(), format!("{kbps}k")];
+    if codec != "libsvtav1" {
+        v.extend(["-maxrate".to_string(), format!("{}k", kbps * 3 / 2)]);
+        v.extend(["-bufsize".to_string(), format!("{}k", kbps * 2)]);
     }
     v
 }
@@ -471,12 +599,37 @@ pub fn has_libvmaf(ffmpeg: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 找配套的 ffprobe：先看 ffmpeg 同目录，再查 PATH。
+/// 旧实现只拼同目录、不校验是否存在，`--ffmpeg` 指向别的目录时
+/// 会拖到编码阶段才报「无法启动命令」，很难定位。
+fn resolve_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
+    let name = if cfg!(windows) {
+        "ffprobe.exe"
+    } else {
+        "ffprobe"
+    };
+    let sibling = ffmpeg.with_file_name(name);
+    if sibling.is_file() {
+        return Some(sibling);
+    }
+    which_in_path(name)
+}
+
 pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
+    if let Some(p) = explicit {
+        if !p.is_file() {
+            bail!("--ffmpeg 指向的文件不存在: {}", p.display());
+        }
+    }
     let mut candidates: Vec<PathBuf> = match explicit {
         Some(p) => vec![p.to_path_buf()],
         None => {
             let mut v: Vec<PathBuf> = FFMPEG_CANDIDATES.iter().map(PathBuf::from).collect();
-            let exe_name = if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" };
+            let exe_name = if cfg!(windows) {
+                "ffmpeg.exe"
+            } else {
+                "ffmpeg"
+            };
             if let Some(p) = which_in_path(exe_name) {
                 v.push(p);
             }
@@ -485,17 +638,29 @@ pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     };
     candidates.dedup();
     let mut fallback: Option<(PathBuf, PathBuf)> = None;
+    let mut missing_probe: Option<PathBuf> = None;
     for exe in candidates {
-        if exe.is_file() {
-            let probe_name = if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" };
-            let probe = exe.with_file_name(probe_name);
-            if has_libvmaf(&exe) {
-                return Ok((exe, probe));
-            }
-            if fallback.is_none() {
-                fallback = Some((exe, probe));
-            }
+        if !exe.is_file() {
+            continue;
         }
+        let Some(probe) = resolve_ffprobe(&exe) else {
+            missing_probe.get_or_insert(exe);
+            continue;
+        };
+        if has_libvmaf(&exe) {
+            return Ok((exe, probe));
+        }
+        if fallback.is_none() {
+            fallback = Some((exe, probe));
+        }
+    }
+    if let Some(exe) = missing_probe {
+        bail!(
+            "找到 ffmpeg（{}）但同目录和 PATH 里都没有 ffprobe。\n\
+             ffprobe 用来读时长、分辨率和码率，缺它无法开始。\n\
+             请把 ffprobe 放到该 ffmpeg 旁边，或把含 ffprobe 的目录加进 PATH。",
+            exe.display()
+        );
     }
     fallback.ok_or_else(|| anyhow!("找不到 ffmpeg；用 --ffmpeg 显式指定路径"))
 }
@@ -546,7 +711,8 @@ pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
         bail!("视频时长无效");
     }
 
-    // 原片码率：容器 → 视频流 → 文件大小÷时长，逐级回退
+    // 原片码率：视频流 → 容器 → 文件大小÷时长，逐级回退。
+    // 视频流优先，因为容器码率含音轨和封装开销，多音轨素材能差出几十个百分点。
     let parsed = |s: &Option<String>| {
         s.as_deref()
             .and_then(|v| v.parse::<u64>().ok())
@@ -556,8 +722,8 @@ pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
         .ok()
         .map(|m| (m.len() as f64 * 8.0 / duration) as u64)
         .filter(|v| *v > 0);
-    let bitrate_kbps = parsed(&data.format.bit_rate)
-        .or_else(|| parsed(&st.bit_rate))
+    let bitrate_kbps = parsed(&st.bit_rate)
+        .or_else(|| parsed(&data.format.bit_rate))
         .or(from_size)
         .map(|bps| (bps / 1000).max(1) as u32);
 
@@ -644,13 +810,15 @@ pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| EncoderInfo {
-                    name: String::new(),
-                    label: "探测线程异常".into(),
-                    kind: EncoderKind::Software,
-                    usable: false,
-                    note: "panic".into(),
-                }))
+                .map(|h| {
+                    h.join().unwrap_or_else(|_| EncoderInfo {
+                        name: String::new(),
+                        label: "探测线程异常".into(),
+                        kind: EncoderKind::Software,
+                        usable: false,
+                        note: "panic".into(),
+                    })
+                })
                 .collect()
         });
         infos.extend(batch);
@@ -664,9 +832,7 @@ pub fn sort_encoders(infos: &mut [EncoderInfo]) {
     infos.sort_by(|a, b| {
         b.usable
             .cmp(&a.usable)
-            .then_with(|| {
-                (a.kind == EncoderKind::Software).cmp(&(b.kind == EncoderKind::Software))
-            })
+            .then_with(|| (a.kind == EncoderKind::Software).cmp(&(b.kind == EncoderKind::Software)))
             .then_with(|| a.label.cmp(&b.label))
     });
 }
@@ -760,7 +926,11 @@ pub fn make_ref_clip(cfg: &SearchConfig, start: f64, out: &Path) -> Result<()> {
 
 pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -> Result<()> {
     let tuning = tuning_args(&cfg.codec, &cfg.preset, &cfg.tune);
-    let build = |extra: &[String]| {
+    let no_tuning: Vec<String> = Vec::new();
+    let rc_full = rate_control_args(&cfg.codec, kbps);
+    let rc_bare = vec!["-b:v".to_string(), format!("{kbps}k")];
+
+    let build = |tuning: &[String], rc: &[String]| {
         let mut cmd = Command::new(&cfg.ffmpeg);
         cmd.arg("-hide_banner")
             .arg("-nostdin")
@@ -773,14 +943,9 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
             .arg("-dn")
             .arg("-c:v")
             .arg(&cfg.codec);
-        cmd.args(extra);
-        cmd.arg("-b:v")
-            .arg(format!("{kbps}k"))
-            .arg("-maxrate")
-            .arg(format!("{}k", kbps * 3 / 2))
-            .arg("-bufsize")
-            .arg(format!("{}k", kbps * 2))
-            .arg("-pix_fmt")
+        cmd.args(tuning);
+        cmd.args(rc);
+        cmd.arg("-pix_fmt")
             .arg("yuv420p")
             .arg("-fps_mode")
             .arg("passthrough")
@@ -789,22 +954,76 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
         cmd
     };
 
-    let mut cmd = build(&tuning);
-    match run_cmd(&mut cmd) {
-        Ok(_) => Ok(()),
-        // 某些 ffmpeg 构建 / 封装器不认这组 preset 参数，去掉后重试一次
-        Err(first) if !tuning.is_empty() => {
-            let mut retry = build(&[]);
-            match run_cmd(&mut retry) {
-                Ok(_) => Ok(()),
-                Err(_) => Err(first),
-            }
-        }
-        Err(e) => Err(e),
+    // 逐级降级：完整参数 → 去掉 preset → 去掉码率上下限 → 两者都去。
+    // 不同封装器 / 不同构建对 preset 和 -maxrate 的接受度不一样，硬碰会直接让整轮搜索失败。
+    let mut attempts: Vec<(&[String], &[String])> = vec![(&tuning, &rc_full)];
+    if !tuning.is_empty() {
+        attempts.push((&no_tuning, &rc_full));
     }
+    if rc_full != rc_bare {
+        attempts.push((&tuning, &rc_bare));
+        if !tuning.is_empty() {
+            attempts.push((&no_tuning, &rc_bare));
+        }
+    }
+
+    let mut last_err: Option<anyhow::Error> = None;
+    for (t, rc) in attempts {
+        let mut cmd = build(t, rc);
+        match run_cmd(&mut cmd) {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("编码 {kbps} kbps 失败：没有可用的参数组合")))
 }
 
-pub fn measure_vmaf(
+/// 构建是否带 xpsnr 滤镜（FFmpeg 7.0 起才有）。
+pub fn has_xpsnr(ffmpeg: &Path) -> bool {
+    Command::new(ffmpeg)
+        .args(["-hide_banner", "-filters"])
+        .output()
+        .map(|o| {
+            String::from_utf8_lossy(&o.stdout)
+                .lines()
+                .any(|l| l.split_whitespace().nth(1) == Some("xpsnr"))
+        })
+        .unwrap_or(false)
+}
+
+/// 解析 xpsnr 的 stats_file，返回按 (4Y+U+V)/6 加权的平均值。
+fn parse_xpsnr(path: &Path) -> Option<f64> {
+    let text = fs::read_to_string(path).ok()?;
+    let (mut sy, mut su, mut sv, mut n) = (0.0f64, 0.0f64, 0.0f64, 0u32);
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        let (mut y, mut u, mut v) = (None, None, None);
+        for w in toks.windows(2) {
+            match w[0] {
+                "y:" => y = w[1].parse::<f64>().ok(),
+                "u:" => u = w[1].parse::<f64>().ok(),
+                "v:" => v = w[1].parse::<f64>().ok(),
+                _ => {}
+            }
+        }
+        if let (Some(y), Some(u), Some(v)) = (y, u, v) {
+            sy += y;
+            su += u;
+            sv += v;
+            n += 1;
+        }
+    }
+    if n == 0 {
+        return None;
+    }
+    let n = n as f64;
+    Some((4.0 * (sy / n) + su / n + sv / n) / 6.0)
+}
+
+/// 一次解码同时算 VMAF 和 XPSNR。
+/// `with_xpsnr` 为 false 时只算 VMAF，行为与旧版一致。
+#[allow(clippy::too_many_arguments)]
+pub fn measure_quality(
     ffmpeg: &Path,
     ref_clip: &Path,
     enc: &Path,
@@ -812,15 +1031,23 @@ pub fn measure_vmaf(
     work: &Path,
     tag: &str,
     model: &str,
-) -> Result<f64> {
+    with_xpsnr: bool,
+) -> Result<Score> {
     let log_name = format!("vmaf_{tag}.json");
+    let x_name = format!("xpsnr_{tag}.log");
     let log_path = work.join(&log_name);
+    let x_path = work.join(&x_name);
     let _ = fs::remove_file(&log_path);
-    let vf = format!(
-        "[0:v]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p[d];\
-         [1:v]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p[r];\
-         [d][r]libvmaf=model=version={model}:log_fmt=json:log_path={log_name}"
-    );
+    let _ = fs::remove_file(&x_path);
+
+    let prep = |label: &str, split: bool| {
+        format!(
+            "[{label}]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p{}",
+            if split { ",split=2" } else { "" }
+        )
+    };
+    let vmaf = format!("libvmaf=model=version={model}:log_fmt=json:log_path={log_name}");
+
     let mut cmd = Command::new(ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-nostdin")
@@ -830,17 +1057,42 @@ pub fn measure_vmaf(
         .arg(enc)
         .arg("-i")
         .arg(ref_clip)
-        .arg("-filter_complex")
-        .arg(vf)
-        .arg("-an")
+        .arg("-filter_complex");
+    if with_xpsnr {
+        cmd.arg(format!(
+            "{}[da][db];{}[ra][rb];[da][ra]{vmaf}[v];[db][rb]xpsnr=stats_file={x_name}[x]",
+            prep("0:v", true),
+            prep("1:v", true)
+        ))
+        .arg("-map")
+        .arg("[v]")
+        .arg("-map")
+        .arg("[x]");
+    } else {
+        cmd.arg(format!(
+            "{}[d];{}[r];[d][r]{vmaf}",
+            prep("0:v", false),
+            prep("1:v", false)
+        ));
+    }
+    cmd.arg("-an")
         .arg("-f")
         .arg("null")
         .arg("-")
         .current_dir(work);
     run_cmd(&mut cmd)?;
+
     let text = fs::read_to_string(&log_path).context("libvmaf 未生成日志")?;
     let log: VmafLog = serde_json::from_str(&text).context("VMAF JSON 解析失败")?;
-    Ok(log.pooled_metrics.vmaf.mean)
+    let xpsnr = if with_xpsnr {
+        parse_xpsnr(&x_path)
+    } else {
+        None
+    };
+    Ok(Score {
+        vmaf: log.pooled_metrics.vmaf.mean,
+        xpsnr,
+    })
 }
 
 fn evaluate(
@@ -849,17 +1101,17 @@ fn evaluate(
     ref_clip: &Path,
     tag: u32,
     work: &Path,
-    cache: &mut HashMap<u32, f64>,
-    trials: &mut Vec<(u32, f64)>,
+    cache: &mut HashMap<u32, Score>,
+    trials: &mut Vec<Trial>,
     kbps: u32,
     log: &dyn Fn(&str),
-) -> Result<f64> {
+) -> Result<Score> {
     if let Some(&v) = cache.get(&kbps) {
         return Ok(v);
     }
     let enc = work.join(format!("enc_{tag}_{kbps}.mkv"));
     encode_clip(cfg, ref_clip, kbps, &enc)?;
-    let score = measure_vmaf(
+    let score = measure_quality(
         &cfg.ffmpeg,
         ref_clip,
         &enc,
@@ -867,15 +1119,104 @@ fn evaluate(
         work,
         &format!("{tag}_{kbps}"),
         &cfg.model,
+        cfg.xpsnr,
     )?;
     cache.insert(kbps, score);
-    trials.push((kbps, (score * 1000.0).round() / 1000.0));
-    log(&format!("{kbps:>6} kbps -> VMAF {score:.2}"));
+    trials.push(Trial {
+        kbps,
+        vmaf: (score.vmaf * 1000.0).round() / 1000.0,
+        xpsnr: score.xpsnr.map(|x| (x * 1000.0).round() / 1000.0),
+    });
+    match score.xpsnr {
+        Some(x) => log(&format!(
+            "{kbps:>6} kbps -> VMAF {:.2} | XPSNR {x:.2}",
+            score.vmaf
+        )),
+        None => log(&format!("{kbps:>6} kbps -> VMAF {:.2}", score.vmaf)),
+    }
     let _ = fs::remove_file(&enc);
     Ok(score)
 }
 
-/// 并行评估一批独立码率点；单点失败会中止整批。
+/// 视频过短时把片段长度缩到视频一半（下限 2s），避免默认 15s 直接越界。
+pub fn effective_clip(meta: &Meta, clip: f64) -> f64 {
+    if meta.duration < clip + 1.0 {
+        (meta.duration / 2.0).max(2.0)
+    } else {
+        clip
+    }
+}
+
+/// 采样计划：默认 05:15 + 正中；按起点去重，并剔除越界片段。
+pub fn sampling_plan(cfg: &SearchConfig, meta: &Meta) -> Result<SamplingPlan> {
+    let mut times: Vec<(String, f64)> = Vec::new();
+    if cfg.at.is_empty() {
+        times.push(("00:05:15".to_string(), parse_time("00:05:15")?));
+    } else {
+        for spec in &cfg.at {
+            times.push((spec.clone(), parse_time(spec)?));
+        }
+    }
+    if cfg.center {
+        times.push((
+            "center".to_string(),
+            (meta.duration - cfg.clip).max(0.0) / 2.0,
+        ));
+    }
+    times.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    let mut skipped = Vec::new();
+    let mut kept: Vec<(String, f64)> = Vec::new();
+    for (label, start) in times {
+        if let Some((dup, _)) = kept.iter().find(|(_, s)| (s - start).abs() < 1e-3) {
+            skipped.push(format!("跳过 {label}: 起点与 {dup} 相同"));
+            continue;
+        }
+        if start < 0.0 || start + cfg.clip > meta.duration + 1e-6 {
+            skipped.push(format!(
+                "跳过 {label}: {} ~ {} 超出视频时长 {}",
+                fmt_time(start),
+                fmt_time(start + cfg.clip),
+                fmt_time(meta.duration)
+            ));
+            continue;
+        }
+        kept.push((label, start));
+    }
+    Ok(SamplingPlan {
+        times: kept,
+        skipped,
+    })
+}
+
+/// 码率候选阶梯：粗扫档位按上限/下限裁剪，并保证上限本身是一个候选点。
+pub fn bitrate_plan(cfg: &SearchConfig, meta: &Meta) -> Result<RatePlan> {
+    // 上限：显式指定优先；否则取原片码率的 75%（压缩测试不必超过原片）
+    let cap = cfg.bitrate_max.unwrap_or_else(|| auto_cap_kbps(meta));
+    let floor = cfg.bitrate_min.unwrap_or(0);
+    if floor > cap {
+        bail!(
+            "码率下限 {floor} kbps 高于上限 {cap} kbps\
+             （上限默认取原片码率的 75%，可用 --bitrate-max 覆盖）"
+        );
+    }
+
+    let mut rates: Vec<u32> = coarse_rates(meta.width, meta.height)
+        .into_iter()
+        .filter(|&r| r <= cap && r >= floor)
+        .collect();
+    // 阶梯最高点够不到上限时补一个上限点，避免搜索区间被截短
+    if rates.last() != Some(&cap) {
+        rates.push(cap);
+    }
+    rates.sort_unstable();
+    rates.dedup();
+    if rates.is_empty() {
+        rates.push(cap);
+    }
+    Ok(RatePlan { rates, cap, floor })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn eval_points(
     cfg: &SearchConfig,
@@ -883,11 +1224,11 @@ fn eval_points(
     ref_clip: &Path,
     tag: u32,
     work: &Path,
-    cache: &HashMap<u32, f64>,
+    cache: &HashMap<u32, Score>,
     points: &[u32],
     parallel: usize,
     log: &dyn Fn(&str),
-) -> Result<Vec<(u32, f64)>> {
+) -> Result<Vec<(u32, Score)>> {
     let todo: Vec<u32> = points
         .iter()
         .copied()
@@ -902,14 +1243,14 @@ fn eval_points(
         if is_cancelled(cfg) {
             return Err(CancelledError.into());
         }
-        let results: Vec<Result<(u32, f64)>> = std::thread::scope(|s| {
+        let results: Vec<Result<(u32, Score)>> = std::thread::scope(|s| {
             let handles: Vec<_> = chunk
                 .iter()
                 .map(|&kbps| {
-                    s.spawn(move || -> Result<(u32, f64)> {
+                    s.spawn(move || -> Result<(u32, Score)> {
                         let enc = work.join(format!("enc_{tag}_{kbps}.mkv"));
                         encode_clip(cfg, ref_clip, kbps, &enc)?;
-                        let score = measure_vmaf(
+                        let score = measure_quality(
                             &cfg.ffmpeg,
                             ref_clip,
                             &enc,
@@ -917,6 +1258,7 @@ fn eval_points(
                             work,
                             &format!("{tag}_{kbps}"),
                             &cfg.model,
+                            cfg.xpsnr,
                         )?;
                         let _ = fs::remove_file(&enc);
                         Ok((kbps, score))
@@ -925,12 +1267,18 @@ fn eval_points(
                 .collect();
             handles
                 .into_iter()
-                .map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("编码线程异常退出"))))
+                .map(|h| {
+                    h.join()
+                        .unwrap_or_else(|_| Err(anyhow!("编码线程异常退出")))
+                })
                 .collect()
         });
         for r in results {
             let (k, s) = r?;
-            log(&format!("{k:>6} kbps -> VMAF {s:.2}"));
+            match s.xpsnr {
+                Some(x) => log(&format!("{k:>6} kbps -> VMAF {:.2} | XPSNR {x:.2}", s.vmaf)),
+                None => log(&format!("{k:>6} kbps -> VMAF {:.2}", s.vmaf)),
+            }
             out.push((k, s));
         }
     }
@@ -944,34 +1292,13 @@ fn search_one(
     tag: u32,
     work: &Path,
     log: &dyn Fn(&str),
-) -> Result<(u32, f64, Vec<(u32, f64)>)> {
-    // 上限：显式指定优先；否则取原片码率的 75%（压缩测试不需要超过原片）
-    let cap = cfg.bitrate_max.unwrap_or_else(|| auto_cap_kbps(meta));
-    let min = cfg.bitrate_min.unwrap_or(0);
-    if min > cap {
-        bail!(
-            "码率下限 {min} kbps 高于上限 {cap} kbps\
-             （上限默认取原片码率的 75%，可用 --bitrate-max 覆盖）"
-        );
-    }
+) -> Result<(u32, Score, Vec<Trial>)> {
+    let rate_plan = bitrate_plan(cfg, meta)?;
+    let floor = rate_plan.floor;
+    let rates = rate_plan.rates;
 
-    let mut rates: Vec<u32> = coarse_rates(meta.width, meta.height)
-        .into_iter()
-        .filter(|&r| r <= cap)
-        .filter(|&r| r >= min)
-        .collect();
-    // 阶梯最高点够不到上限时补一个上限点，避免搜索区间被截短
-    if rates.last() != Some(&cap) {
-        rates.push(cap);
-    }
-    rates.sort_unstable();
-    rates.dedup();
-    if rates.is_empty() {
-        rates.push(cap);
-    }
-
-    let mut cache: HashMap<u32, f64> = HashMap::new();
-    let mut trials: Vec<(u32, f64)> = Vec::new();
+    let mut cache: HashMap<u32, Score> = HashMap::new();
+    let mut trials: Vec<Trial> = Vec::new();
 
     let parallel = effective_parallel(cfg);
     let mut found: Option<u32> = None;
@@ -979,8 +1306,12 @@ fn search_one(
         let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, chunk, parallel, log)?;
         for &(k, s) in &res {
             cache.insert(k, s);
-            trials.push((k, (s * 1000.0).round() / 1000.0));
-            if found.is_none() && s >= cfg.threshold {
+            trials.push(Trial {
+                kbps: k,
+                vmaf: (s.vmaf * 1000.0).round() / 1000.0,
+                xpsnr: s.xpsnr.map(|x| (x * 1000.0).round() / 1000.0),
+            });
+            if found.is_none() && s.vmaf >= cfg.threshold {
                 found = Some(k);
             }
         }
@@ -1000,7 +1331,7 @@ fn search_one(
     let mut lo = if idx > 0 {
         rates[idx - 1]
     } else {
-        (rates[0] / 4).max(50)
+        (rates[0] / 4).max(50).max(floor)
     };
     if idx == 0 {
         while lo >= 50 && lo < hi {
@@ -1008,13 +1339,21 @@ fn search_one(
                 return Err(CancelledError.into());
             }
             let s = evaluate(
-                cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, lo, log,
+                cfg,
+                meta,
+                ref_clip,
+                tag,
+                work,
+                &mut cache,
+                &mut trials,
+                lo,
+                log,
             )?;
-            if s < cfg.threshold {
+            if s.vmaf < cfg.threshold {
                 break;
             }
             hi = lo;
-            let next = (lo / 2).max(50);
+            let next = (lo / 2).max(50).max(floor);
             if next >= lo {
                 break;
             }
@@ -1037,9 +1376,17 @@ fn search_one(
             }
         }
         let s = evaluate(
-            cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, mid, log,
+            cfg,
+            meta,
+            ref_clip,
+            tag,
+            work,
+            &mut cache,
+            &mut trials,
+            mid,
+            log,
         )?;
-        if s >= cfg.threshold {
+        if s.vmaf >= cfg.threshold {
             hi = mid;
         } else {
             lo = mid;
@@ -1047,6 +1394,9 @@ fn search_one(
     }
 
     // VMAF 对码率并非严格单调：收敛后对达标点下方、不达标点上方各复验。
+    // 这里只用局部变量 best 做上界，不再回写 hi/lo 之外的区间状态：
+    // 复验结束后 hi 不再被读，best 就是最终答案；lo 只在下降复验失败时收窄，
+    // 供后面的 lo*1.03 往上探针使用。所以「复验不更新 hi」不构成逻辑缺陷。
     let mut best = hi;
     for _ in 0..2 {
         let probe = (best as f64 * 0.97).round() as u32;
@@ -1054,9 +1404,17 @@ fn search_one(
             break;
         }
         let s = evaluate(
-            cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log,
+            cfg,
+            meta,
+            ref_clip,
+            tag,
+            work,
+            &mut cache,
+            &mut trials,
+            probe,
+            log,
         )?;
-        if s >= cfg.threshold {
+        if s.vmaf >= cfg.threshold {
             best = probe;
         } else {
             lo = probe;
@@ -1066,9 +1424,17 @@ fn search_one(
     let probe_up = (lo as f64 * 1.03).round() as u32;
     if probe_up > lo && probe_up < best {
         let s = evaluate(
-            cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe_up, log,
+            cfg,
+            meta,
+            ref_clip,
+            tag,
+            work,
+            &mut cache,
+            &mut trials,
+            probe_up,
+            log,
         )?;
-        if s >= cfg.threshold {
+        if s.vmaf >= cfg.threshold {
             best = probe_up;
         }
     }
@@ -1084,25 +1450,13 @@ where
     if !cfg.input.is_file() {
         bail!("输入文件不存在: {}", cfg.input.display());
     }
+    cfg.validate()?;
     let meta = probe_video(&cfg.ffprobe, &cfg.input)?;
-    match (meta.bitrate_kbps, cfg.bitrate_max) {
-        (Some(src_br), None) => log(&format!(
-            "原片码率约 {src_br} kbps，自动上限取其 75% = {} kbps（--bitrate-max 可覆盖）",
-            auto_cap_kbps(&meta)
-        )),
-        (None, None) => log(&format!(
-            "未能探测原片码率，自动上限退回分辨率阶梯最高档 {} kbps",
-            auto_cap_kbps(&meta)
-        )),
-        (Some(src_br), Some(cap)) => {
-            log(&format!("原片码率约 {src_br} kbps，手动上限 {cap} kbps"))
-        }
-        (None, Some(cap)) => log(&format!("未能探测原片码率，手动上限 {cap} kbps")),
-    }
+    log(&bitrate_source_note(&meta, cfg.bitrate_max));
 
     let mut cfg = cfg.clone();
-    if meta.duration < cfg.clip + 1.0 {
-        let new_clip = (meta.duration / 2.0).max(2.0);
+    let new_clip = effective_clip(&meta, cfg.clip);
+    if (new_clip - cfg.clip).abs() > 1e-9 {
         log(&format!(
             "视频仅 {:.1}s，片段长度由 {:.1}s 自动调整为 {:.1}s",
             meta.duration, cfg.clip, new_clip
@@ -1110,37 +1464,26 @@ where
         cfg.clip = new_clip;
     }
 
-    let mut times: Vec<(String, f64)> = Vec::new();
-    if cfg.at.is_empty() {
-        times.push(("00:05:15".to_string(), parse_time("00:05:15")?));
-    } else {
-        for spec in &cfg.at {
-            times.push((spec.clone(), parse_time(spec)?));
-        }
+    let plan = sampling_plan(&cfg, &meta)?;
+    for note in &plan.skipped {
+        log(note);
     }
-    if cfg.center {
-        times.push((
-            "center".to_string(),
-            (meta.duration - cfg.clip).max(0.0) / 2.0,
-        ));
-    }
-    times.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    times.retain(|(label, start)| {
-        let ok = *start >= 0.0 && *start + cfg.clip <= meta.duration + 1e-6;
-        if !ok {
-            log(&format!(
-                "跳过 {label}: {} ~ {} 超出视频时长 {}",
-                fmt_time(*start),
-                fmt_time(*start + cfg.clip),
-                fmt_time(meta.duration)
-            ));
-        }
-        ok
-    });
-    if times.is_empty() {
+    if plan.times.is_empty() {
         bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
     }
+    let rate_plan = bitrate_plan(&cfg, &meta)?;
+    log(&format!(
+        "码率候选: {} kbps（上限 {} / 下限 {}）",
+        rate_plan
+            .rates
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(" → "),
+        rate_plan.cap,
+        rate_plan.floor
+    ));
+    let times = plan.times;
 
     let total = times.len();
     let work = tempfile::tempdir().context("创建临时目录失败")?;
@@ -1165,14 +1508,22 @@ where
         make_ref_clip(&cfg, *start, &ref_clip)?;
 
         match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), &log) {
-            Ok((kbps, vmaf, trials)) => {
-                let pass = vmaf >= cfg.threshold;
-                log(&format!(
-                    "  => {} {} kbps, VMAF {:.2}",
-                    if pass { "达标" } else { "未达标" },
-                    kbps,
-                    vmaf
-                ));
+            Ok((kbps, score, trials)) => {
+                let pass = score.vmaf >= cfg.threshold;
+                match score.xpsnr {
+                    Some(x) => log(&format!(
+                        "  => {} {} kbps, VMAF {:.2}, XPSNR {x:.2}",
+                        if pass { "达标" } else { "未达标" },
+                        kbps,
+                        score.vmaf
+                    )),
+                    None => log(&format!(
+                        "  => {} {} kbps, VMAF {:.2}",
+                        if pass { "达标" } else { "未达标" },
+                        kbps,
+                        score.vmaf
+                    )),
+                }
                 rows.push(Row {
                     clip: i + 1,
                     label: label.clone(),
@@ -1180,7 +1531,8 @@ where
                     end: *start + cfg.clip,
                     kbps,
                     model: cfg.model.clone(),
-                    vmaf,
+                    vmaf: score.vmaf,
+                    xpsnr: score.xpsnr,
                     pass,
                     trials,
                 });
@@ -1205,6 +1557,24 @@ where
 
 pub fn global_recommendation(rows: &[Row]) -> Option<u32> {
     rows.iter().filter(|r| r.pass).map(|r| r.kbps).max()
+}
+
+/// 有片段未达标时，全局建议码率只覆盖了达标片段，必须显式提示，否则会被当成「全片可用」。
+pub fn recommendation_caveat(rows: &[Row]) -> Option<String> {
+    let failed: Vec<&Row> = rows.iter().filter(|r| !r.pass).collect();
+    if failed.is_empty() {
+        return None;
+    }
+    let names = failed
+        .iter()
+        .map(|r| r.label.as_str())
+        .collect::<Vec<_>>()
+        .join("、");
+    Some(format!(
+        "注意：{} 段未达标（{}）。全局建议只覆盖达标片段，不代表全片都能达到目标 VMAF。",
+        failed.len(),
+        names
+    ))
 }
 
 #[cfg(test)]
@@ -1293,18 +1663,200 @@ mod tests {
     }
 
     #[test]
-    fn test_tuning_args_per_encoder() {        assert_eq!(
+    fn test_tuning_args_per_encoder() {
+        assert_eq!(
             tuning_args("av1_nvenc", "", "hq").join(" "),
             "-preset p6 -tune hq -rc vbr"
         );
         assert_eq!(tuning_args("libaom-av1", "", "").join(" "), "-cpu-used 6");
         assert_eq!(tuning_args("av1_amf", "", "").join(" "), "-quality quality");
-        assert_eq!(tuning_args("libx264", "slow", "hq").join(" "), "-preset slow");
+        assert_eq!(
+            tuning_args("libx264", "slow", "hq").join(" "),
+            "-preset slow"
+        );
         assert_eq!(tuning_args("libsvtav1", "9", "").join(" "), "-preset 9");
         assert_eq!(
             tuning_args("libvpx-vp9", "", "").join(" "),
             "-deadline good -cpu-used 2"
         );
         assert!(tuning_args("h264_vaapi", "", "").is_empty());
+    }
+
+    fn test_cfg() -> SearchConfig {
+        SearchConfig {
+            input: PathBuf::from("x.mp4"),
+            ffmpeg: PathBuf::from("ffmpeg"),
+            ffprobe: PathBuf::from("ffprobe"),
+            at: Vec::new(),
+            center: true,
+            clip: 15.0,
+            threshold: 95.0,
+            model: "vmaf_v1.0.16_3d0h".into(),
+            codec: "av1_nvenc".into(),
+            preset: String::new(),
+            tune: "hq".into(),
+            bitrate_min: None,
+            bitrate_max: None,
+            max_iter: 7,
+            parallel: 0,
+            xpsnr: true,
+            cancel: None,
+        }
+    }
+
+    fn test_meta(duration: f64, br: Option<u32>) -> Meta {
+        Meta {
+            duration,
+            width: 1920,
+            height: 1080,
+            fps: 60.0,
+            bitrate_kbps: br,
+        }
+    }
+
+    #[test]
+    fn test_csv_field_escaping() {
+        assert_eq!(csv_field("plain"), "plain");
+        assert_eq!(csv_field("a,b"), "\"a,b\"");
+        assert_eq!(csv_field("a\"b"), "\"a\"\"b\"");
+        assert_eq!(csv_field("a\nb"), "\"a\nb\"");
+        // 带逗号的标签必须整列保持 9 个字段的形态
+        let mut row = Row {
+            clip: 1,
+            label: "a,b".into(),
+            start: 0.0,
+            end: 15.0,
+            kbps: 1000,
+            model: "m".into(),
+            vmaf: 95.0,
+            xpsnr: Some(42.0),
+            pass: true,
+            trials: vec![Trial {
+                kbps: 1000,
+                vmaf: 95.0,
+                xpsnr: Some(42.0),
+            }],
+        };
+        let line = row.to_csv_line();
+        assert!(line.contains("\"a,b\""));
+        row.label = "ok".into();
+        assert!(!row.to_csv_line().contains('"'));
+    }
+
+    #[test]
+    fn test_rate_control_args_per_encoder() {
+        // libsvtav1 的 VBR 不接受 -maxrate，一给就拒绝打开编码器
+        assert_eq!(rate_control_args("libsvtav1", 3000).join(" "), "-b:v 3000k");
+        let nv = rate_control_args("av1_nvenc", 3000).join(" ");
+        assert!(nv.contains("-maxrate 4500k"));
+        assert!(nv.contains("-bufsize 6000k"));
+    }
+
+    #[test]
+    fn test_effective_clip() {
+        assert_eq!(effective_clip(&test_meta(600.0, None), 15.0), 15.0);
+        // 14s 视频配 15s 片段：缩到一半
+        assert_eq!(effective_clip(&test_meta(14.0, None), 15.0), 7.0);
+        // 极短视频也不会低于 2s
+        assert_eq!(effective_clip(&test_meta(3.0, None), 15.0), 2.0);
+    }
+
+    #[test]
+    fn test_sampling_plan_skips_and_dedup() {
+        // 645s 视频：中心点正好等于 05:15，应去重成 1 段
+        let cfg = test_cfg();
+        let plan = sampling_plan(&cfg, &test_meta(645.0, None)).unwrap();
+        assert_eq!(plan.times.len(), 1, "重复起点应合并");
+        assert!(!plan.skipped.is_empty());
+
+        // 短视频：05:15 越界被跳过，只留中心段
+        let plan = sampling_plan(&cfg, &test_meta(100.0, None)).unwrap();
+        assert_eq!(plan.times.len(), 1);
+        assert!(plan.skipped.iter().any(|s| s.contains("05:15")));
+    }
+
+    #[test]
+    fn test_bitrate_plan_cap() {
+        let meta = test_meta(600.0, Some(8000));
+        let plan = bitrate_plan(&test_cfg(), &meta).unwrap();
+        assert_eq!(plan.cap, 6000, "自动上限 = 原片 75%");
+        assert_eq!(*plan.rates.last().unwrap(), 6000);
+
+        // 手动上限高于阶梯最高档时要补进去，否则区间被截短
+        let mut cfg = test_cfg();
+        cfg.bitrate_max = Some(7000);
+        let plan = bitrate_plan(&cfg, &meta).unwrap();
+        assert_eq!(*plan.rates.last().unwrap(), 7000);
+
+        // 下限高于上限要报错
+        cfg.bitrate_min = Some(9000);
+        assert!(bitrate_plan(&cfg, &meta).is_err());
+    }
+
+    #[test]
+    fn test_validate_rejects_bad_params() {
+        let mut cfg = test_cfg();
+        assert!(cfg.validate().is_ok());
+
+        cfg.threshold = 1000.0;
+        assert!(cfg.validate().is_err());
+        cfg.threshold = 95.0;
+
+        cfg.clip = f64::NAN;
+        assert!(cfg.validate().is_err());
+        cfg.clip = 15.0;
+
+        cfg.max_iter = 0;
+        assert!(cfg.validate().is_err());
+        cfg.max_iter = 7;
+
+        cfg.bitrate_min = Some(3000);
+        cfg.bitrate_max = Some(1000);
+        assert!(cfg.validate().is_err());
+
+        cfg.bitrate_min = None;
+        cfg.bitrate_max = Some(0);
+        assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn test_parse_xpsnr_weighting() {
+        let dir = std::env::temp_dir().join(format!("xpsnr_t{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("x.log");
+        std::fs::write(
+            &f,
+            "n:    1  XPSNR y: 40.0  XPSNR u: 40.0  XPSNR v: 40.0\n\
+             n:    2  XPSNR y: 50.0  XPSNR u: 50.0  XPSNR v: 50.0\n",
+        )
+        .unwrap();
+        let v = parse_xpsnr(&f).unwrap();
+        assert!((v - 45.0).abs() < 1e-6, "4:1:1 加权后应为 45，实际 {v}");
+
+        // Y 权重是 4，所以 Y 高 U/V 低时结果应偏向 Y
+        std::fs::write(&f, "n:    1  XPSNR y: 60.0  XPSNR u: 30.0  XPSNR v: 30.0\n").unwrap();
+        let v = parse_xpsnr(&f).unwrap();
+        assert!((v - 50.0).abs() < 1e-6, "应为 (4*60+30+30)/6=50，实际 {v}");
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_dir(&dir);
+    }
+
+    #[test]
+    fn test_recommendation_caveat() {
+        let row = |label: &str, pass: bool| Row {
+            clip: 1,
+            label: label.into(),
+            start: 0.0,
+            end: 15.0,
+            kbps: 1000,
+            model: "m".into(),
+            vmaf: 95.0,
+            xpsnr: None,
+            pass,
+            trials: Vec::new(),
+        };
+        assert!(recommendation_caveat(&[row("a", true), row("b", true)]).is_none());
+        let warn = recommendation_caveat(&[row("a", true), row("b", false)]).unwrap();
+        assert!(warn.contains("b"));
     }
 }

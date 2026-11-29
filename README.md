@@ -45,7 +45,7 @@ cargo build --release
 
 ### GUI
 
-双击 `AutoVmafTargetGui.exe`：选视频 → 选编码器（可用在前，不支持的置灰沉底）→ 填目标 VMAF → 选模型或「按视频推荐」→ 开始搜索。结果可导出 CSV。窗口可缩放，下拉框尺寸随窗口自适应。
+双击 `AutoVmafTargetGui.exe`：选视频 → 选编码器（可用在前，不支持的置灰沉底）→ 填目标 VMAF（默认 90）→ 选模型或「按视频推荐」→ 开始搜索。高级参数里可以开关 XPSNR。结果可导出 CSV。窗口可缩放，下拉框尺寸随窗口自适应。
 
 ### CLI
 
@@ -59,7 +59,7 @@ AutoVmafTarget.exe --doc av1_qsv      # 只看一个
 |---|---|---|
 | `-i, --input` | 必填（`--doc` 除外） | 输入视频 |
 | `--codec` | `av1_nvenc` | 编码器名 |
-| `--threshold` | `95` | 目标 VMAF |
+| `--threshold` | `90` | 目标 VMAF |
 | `--model` | `vmaf_v1.0.16_3d0h` | VMAF 模型 |
 | `--preset` / `--tune` | 按编码器 / `hq` | preset 留空用该编码器默认；tune 仅 NVENC |
 | `--at` / `--no-center` | `00:05:15` / 关 | 采样起点，可重复；不加正中片段 |
@@ -67,6 +67,7 @@ AutoVmafTarget.exe --doc av1_qsv      # 只看一个
 | `--bitrate-min` / `--bitrate-max` | 0 / 0 | 码率范围；`0` = 自动，上限见下节 |
 | `--max-iter` | `7` | 二分次数 |
 | `--parallel` | `0` | 仅 CPU 编码器生效；`0` = 自动 |
+| `--no-xpsnr` | 关 | 不额外计算 XPSNR（XPSNR 只记录，不参与二分） |
 | `--out` / `--dry-run` | 自动 / 关 | CSV 路径；只打印计划 |
 | `--ffmpeg` / `--doc` | 自动 / — | 指定 ffmpeg；打印编码器说明 |
 
@@ -74,7 +75,8 @@ AutoVmafTarget.exe --doc av1_qsv      # 只看一个
 
 自动上限 = **原片码率 × 75%**。压到超过原片码率没有意义，所以默认不给搜索空间。
 
-- 原片码率取值顺序：容器 `bit_rate` → 视频流 `bit_rate` → 文件大小 ÷ 时长
+- 原片码率取值顺序：视频流 `bit_rate` → 容器 `bit_rate` → 文件大小 ÷ 时长
+  （视频流优先，因为容器码率含音轨与封装开销，多音轨素材能差出几十个百分点）
 - 都探测不到时退回分辨率阶梯的最高档（1080p→24000、4K→64000 kbps）
 - `--bitrate-max` 显式指定可覆盖；`--bitrate-min` 高于上限会直接报错
 - 若 75% 上限仍达不到目标 VMAF，会如实报「未达标」，此时要么调高上限、要么降低目标分数
@@ -126,10 +128,21 @@ AutoVmafTarget.exe --doc av1_qsv      # 只看一个
 ## 输出
 
 ```
-clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,pass,trials
+clip,label,start_sec,end_sec,bitrate_kbps,model,vmaf,xpsnr,pass,trials
 ```
 
-`trials` 形如 `1500:94.31;1250:93.88`，记录该段每次码率试验的分数，便于回看非单调。
+`trials` 形如 `1500:94.31:38.20;1250:93.88:37.10`（`码率:VMAF:XPSNR`），记录该段每次码率试验的分数，便于回看非单调。未启用 XPSNR 时该字段为空，对应列也留空。
+
+CSV 字段按标准规则转义：含逗号、引号或换行的值（例如 `--at` 里写了逗号）会整体加引号，不会破坏列结构。
+
+## XPSNR（只记录，不参与搜索）
+
+每次 VMAF 比对会在同一趟解码里顺带算 XPSNR，用的是 ffmpeg 的 `xpsnr` 滤镜，结果按 `(4·Y + U + V) / 6` 加权。
+
+- **不参与二分**：码率搜索的判断条件仍然只有 VMAF 阈值，XPSNR 只是附带数据
+- **代价**：1080p60 900 帧的实测，仅 VMAF 30.2s，加 XPSNR 38.6s，约 +28%
+- **可关**：CLI 加 `--no-xpsnr`，GUI 取消勾选「同时计算 XPSNR」
+- **缺少滤镜时自动降级**：构建里没有 `xpsnr`（FFmpeg 7.0 以前）就只算 VMAF，CSV 的 xpsnr 列留空，不会让整轮搜索失败
 
 ## CI
 
@@ -140,6 +153,7 @@ GitHub Actions `windows-latest`：push/PR 跑 `cargo build --release` + `cargo t
 - VMAF 对码率不严格单调，复验降低误判但不保证数学最优
 - FFV1 中间片段占临时空间（1080p60、15s 约数百 MB），结束自动清理
 - 软件编码器多线程本身有非确定性，同码率重复测可差 ±0.1 分
+- XPSNR 只做记录，不参与搜索判定；它和 VMAF 的刻度不同，不能直接互换阈值
 
 ## License
 

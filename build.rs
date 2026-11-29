@@ -6,7 +6,10 @@ fn main() {
     let mut res = winres::WindowsResource::new();
     res.set_icon("assets/AutoVmafTarget.ico");
     res.set("ProductName", "AutoVmafTarget");
-    res.set("FileDescription", "AutoVmafTarget - find lowest bitrate for a target VMAF");
+    res.set(
+        "FileDescription",
+        "AutoVmafTarget - find lowest bitrate for a target VMAF",
+    );
     res.set("OriginalFilename", "AutoVmafTarget.exe");
     res.set("LegalCopyright", "MIT");
     if let Err(e) = res.compile() {

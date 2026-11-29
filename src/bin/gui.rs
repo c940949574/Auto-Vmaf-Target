@@ -1,7 +1,7 @@
 use autovmaftarget::{
-    default_preset, detect_encoders, detect_models, find_ffmpeg, global_recommendation,
-    has_libvmaf, preset_choices, probe_video, recommend_model, run_search, version_line,
-    EncoderInfo, Meta, ModelInfo, Row, SearchConfig,
+    EncoderInfo, Meta, ModelInfo, Row, SearchConfig, default_preset, detect_encoders,
+    detect_models, find_ffmpeg, global_recommendation, has_libvmaf, preset_choices, probe_video,
+    recommend_model, run_search, version_line,
 };
 use eframe::egui;
 use std::fs::File;
@@ -9,7 +9,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 enum Ev {
     Detected {
@@ -50,6 +50,7 @@ struct App {
     tune: String,
     max_iter: usize,
     parallel: usize,
+    xpsnr: bool,
     bitrate_min: u32,
     bitrate_max: u32,
     cancel: Arc<AtomicBool>,
@@ -95,10 +96,9 @@ fn setup_fonts(ctx: &egui::Context) {
     for p in font_candidates() {
         if let Ok(bytes) = std::fs::read(&p) {
             let mut fonts = egui::FontDefinitions::default();
-            fonts.font_data.insert(
-                "cjk".to_owned(),
-                egui::FontData::from_owned(bytes).into(),
-            );
+            fonts
+                .font_data
+                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
             if let Some(f) = fonts.families.get_mut(&egui::FontFamily::Proportional) {
                 f.insert(0, "cjk".to_owned());
             }
@@ -148,7 +148,7 @@ impl App {
             meta: None,
             enc_idx: 0,
             model_idx: 0,
-            threshold: 95.0,
+            threshold: 90.0,
             clip: 15.0,
             at_text: "00:05:15".to_string(),
             use_center: true,
@@ -156,6 +156,7 @@ impl App {
             tune: "hq".to_string(),
             max_iter: 7,
             parallel: 0,
+            xpsnr: true,
             bitrate_min: 0,
             bitrate_max: 0,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -184,11 +185,7 @@ impl App {
         match probe_video(&self.ffprobe_path, &p) {
             Ok(m) => {
                 let rec = recommend_model(m.width, m.height, m.fps);
-                if let Some(i) = self
-                    .models
-                    .iter()
-                    .position(|x| x.usable && x.name == rec)
-                {
+                if let Some(i) = self.models.iter().position(|x| x.usable && x.name == rec) {
                     self.model_idx = i;
                 }
                 self.log.push(format!(
@@ -242,6 +239,7 @@ impl App {
             bitrate_max: (self.bitrate_max > 0).then_some(self.bitrate_max),
             max_iter: self.max_iter,
             parallel: self.parallel,
+            xpsnr: self.xpsnr && autovmaftarget::has_xpsnr(&self.ffmpeg_path),
             cancel: Some(self.cancel.clone()),
         };
 
@@ -320,8 +318,9 @@ impl App {
                     self.ffmpeg_ver = ffmpeg_ver;
                     self.ffmpeg_has_vmaf = has_vmaf;
                     if !has_vmaf {
-                        self.log
-                            .push("警告：当前 ffmpeg 构建不含 libvmaf 滤镜，VMAF 模型不可用".into());
+                        self.log.push(
+                            "警告：当前 ffmpeg 构建不含 libvmaf 滤镜，VMAF 模型不可用".into(),
+                        );
                     }
                     let usable_enc = encoders.iter().filter(|e| e.usable).count();
                     let usable_model = models.iter().filter(|m| m.usable).count();
@@ -455,8 +454,8 @@ impl eframe::App for App {
                 // 弹层高度按「按钮下方还剩多少空间」算，窗口再小也不会被底边裁掉
                 let screen = ui.ctx().screen_rect();
                 let combo_w = (screen.width() * 0.26).clamp(200.0, 340.0);
-                let popup_h = (screen.bottom() - ui.next_widget_position().y - 44.0)
-                    .clamp(120.0, 360.0);
+                let popup_h =
+                    (screen.bottom() - ui.next_widget_position().y - 44.0).clamp(120.0, 360.0);
                 let mut new_idx = None;
                 egui::ComboBox::from_id_salt("enc")
                     .width(combo_w)
@@ -494,8 +493,15 @@ impl eframe::App for App {
                     if let Some(e) = self.encoders.get(i) {
                         let d = default_preset(&e.name);
                         self.preset = d.to_string();
-                        self.log
-                            .push(format!("编码器切换为 {}，preset 重置为 {}", e.name, if d.is_empty() { "（该编码器无 preset）" } else { d }));
+                        self.log.push(format!(
+                            "编码器切换为 {}，preset 重置为 {}",
+                            e.name,
+                            if d.is_empty() {
+                                "（该编码器无 preset）"
+                            } else {
+                                d
+                            }
+                        ));
                     }
                 }
                 if ui
@@ -509,7 +515,11 @@ impl eframe::App for App {
 
             ui.horizontal(|ui| {
                 ui.label("目标 VMAF");
-                ui.add(egui::DragValue::new(&mut self.threshold).range(50.0..=100.0).speed(0.1));
+                ui.add(
+                    egui::DragValue::new(&mut self.threshold)
+                        .range(50.0..=100.0)
+                        .speed(0.1),
+                );
                 ui.separator();
                 ui.label("模型");
                 let current = self
@@ -525,8 +535,8 @@ impl eframe::App for App {
                     .unwrap_or_else(|| "—".into());
                 let screen = ui.ctx().screen_rect();
                 let combo_w = (screen.width() * 0.22).clamp(190.0, 300.0);
-                let popup_h = (screen.bottom() - ui.next_widget_position().y - 44.0)
-                    .clamp(110.0, 220.0);
+                let popup_h =
+                    (screen.bottom() - ui.next_widget_position().y - 44.0).clamp(110.0, 220.0);
                 let mut new_idx = None;
                 egui::ComboBox::from_id_salt("model")
                     .width(combo_w)
@@ -563,15 +573,13 @@ impl eframe::App for App {
                 if ui.button("按视频推荐").clicked() {
                     if let Some(m) = &self.meta {
                         let rec = recommend_model(m.width, m.height, m.fps);
-                        if let Some(i) = self
-                            .models
-                            .iter()
-                            .position(|x| x.usable && x.name == rec)
+                        if let Some(i) = self.models.iter().position(|x| x.usable && x.name == rec)
                         {
                             self.model_idx = i;
                             self.log.push(format!("已按视频推荐模型: {rec}"));
                         } else {
-                            self.log.push(format!("推荐模型 {rec} 不可用，保持当前选择"));
+                            self.log
+                                .push(format!("推荐模型 {rec} 不可用，保持当前选择"));
                         }
                     } else {
                         self.log.push("先选择视频再推荐模型".into());
@@ -582,7 +590,11 @@ impl eframe::App for App {
             egui::CollapsingHeader::new("高级参数").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.label("片段长度(s)");
-                    ui.add(egui::DragValue::new(&mut self.clip).range(2.0..=60.0).speed(0.5));
+                    ui.add(
+                        egui::DragValue::new(&mut self.clip)
+                            .range(2.0..=60.0)
+                            .speed(0.5),
+                    );
                     ui.label("采样起点(逗号分隔)");
                     ui.text_edit_singleline(&mut self.at_text);
                     ui.checkbox(&mut self.use_center, "追加视频正中片段");
@@ -648,12 +660,19 @@ impl eframe::App for App {
                     });
                 });
                 ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.xpsnr, "同时计算 XPSNR");
+                    ui.label("（只记录到结果与 CSV，不参与码率二分）");
+                });
+                ui.horizontal(|ui| {
                     ui.label("码率下限 kbps");
                     ui.add(egui::DragValue::new(&mut self.bitrate_min).range(0..=200000));
                     ui.label("上限 kbps");
                     ui.add(egui::DragValue::new(&mut self.bitrate_max).range(0..=200000));
                     let hint = match &self.meta {
-                        Some(m) => format!("0 = 自动（原片 75% ≈ {} kbps）", autovmaftarget::auto_cap_kbps(m)),
+                        Some(m) => format!(
+                            "0 = 自动（原片 75% ≈ {} kbps）",
+                            autovmaftarget::auto_cap_kbps(m)
+                        ),
                         None => "0 = 自动（原片码率的 75%）".to_string(),
                     };
                     ui.label(hint);
@@ -681,7 +700,8 @@ impl eframe::App for App {
                 }
                 if self.running && ui.button("停止").clicked() {
                     self.cancel.store(true, Ordering::Relaxed);
-                    self.log.push("正在停止…（当前编码/比对会跑完再退出）".into());
+                    self.log
+                        .push("正在停止…（当前编码/比对会跑完再退出）".into());
                 }
                 if self.running {
                     ui.spinner();
@@ -702,28 +722,37 @@ impl eframe::App for App {
                     if self.rows.is_empty() {
                         ui.weak("暂无结果");
                     } else {
-                        egui::Grid::new("result_grid")
-                            .striped(true)
-                            .show(ui, |ui| {
-                                ui.strong("片段");
-                                ui.strong("起点");
-                                ui.strong("码率 kbps");
-                                ui.strong("VMAF");
-                                ui.strong("状态");
+                        egui::Grid::new("result_grid").striped(true).show(ui, |ui| {
+                            ui.strong("片段");
+                            ui.strong("起点");
+                            ui.strong("码率 kbps");
+                            ui.strong("VMAF");
+                            ui.strong("XPSNR");
+                            ui.strong("状态");
+                            ui.end_row();
+                            for r in &self.rows {
+                                ui.label(&r.label);
+                                ui.label(autovmaftarget::fmt_time(r.start));
+                                ui.label(r.kbps.to_string());
+                                ui.label(format!("{:.3}", r.vmaf));
+                                match r.xpsnr {
+                                    Some(x) => ui.label(format!("{x:.3}")),
+                                    None => ui.weak("—"),
+                                };
+                                ui.label(if r.pass { "达标" } else { "未达标" });
                                 ui.end_row();
-                                for r in &self.rows {
-                                    ui.label(&r.label);
-                                    ui.label(autovmaftarget::fmt_time(r.start));
-                                    ui.label(r.kbps.to_string());
-                                    ui.label(format!("{:.3}", r.vmaf));
-                                    ui.label(if r.pass { "达标" } else { "未达标" });
-                                    ui.end_row();
-                                }
-                            });
+                            }
+                        });
                         if let Some(best) = global_recommendation(&self.rows) {
                             ui.label(
-                                egui::RichText::new(format!("全局建议码率: {best} kbps"))
-                                    .strong(),
+                                egui::RichText::new(format!("全局建议码率: {best} kbps")).strong(),
+                            );
+                        }
+                        if let Some(warn) = autovmaftarget::recommendation_caveat(&self.rows) {
+                            ui.label(
+                                egui::RichText::new(warn)
+                                    .small()
+                                    .color(egui::Color32::from_rgb(220, 150, 40)),
                             );
                         }
                     }

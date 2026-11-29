@@ -1,7 +1,7 @@
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use autovmaftarget::{
-    default_preset, encoder_doc, encoder_label, find_ffmpeg, global_recommendation, run_search,
-    version_line, Row, SearchConfig, DOC_NAMES,
+    DOC_NAMES, Row, SearchConfig, default_preset, encoder_doc, encoder_label, find_ffmpeg,
+    global_recommendation, run_search, version_line,
 };
 use clap::Parser;
 use std::fs::File;
@@ -10,7 +10,11 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Parser, Debug)]
-#[command(name = "AutoVmafTarget", version, about = "Find the minimum hardware-encoder bitrate that reaches a target VMAF")]
+#[command(
+    name = "AutoVmafTarget",
+    version,
+    about = "Find the minimum hardware-encoder bitrate that reaches a target VMAF"
+)]
 struct Args {
     /// 输入视频路径
     #[arg(short, long)]
@@ -41,7 +45,7 @@ struct Args {
     clip: f64,
 
     /// VMAF 阈值
-    #[arg(long, default_value_t = 95.0)]
+    #[arg(long, default_value_t = 90.0)]
     threshold: f64,
 
     /// VMAF 内置模型名
@@ -71,6 +75,10 @@ struct Args {
     /// 并行度（仅 CPU 软件编码器生效；0 = 自动，硬件编码固定串行）
     #[arg(long, default_value_t = 0)]
     parallel: usize,
+
+    /// 不额外计算 XPSNR（XPSNR 只做记录，不参与码率二分）
+    #[arg(long)]
+    no_xpsnr: bool,
 
     /// 输出 CSV 路径
     #[arg(long)]
@@ -164,8 +172,12 @@ fn main() -> Result<()> {
     let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
     println!("FFmpeg : {}", version_line(&ffmpeg));
     println!("FFprobe: {}", ffprobe.display());
+    let xpsnr = !args.no_xpsnr && autovmaftarget::has_xpsnr(&ffmpeg);
+    if !args.no_xpsnr && !xpsnr {
+        println!("注意   : 该 ffmpeg 构建不带 xpsnr 滤镜，本次只算 VMAF");
+    }
     println!(
-        "编码器 : {} | preset {} | 模型 {} | 目标 VMAF {}",
+        "编码器 : {} | preset {} | 模型 {} | 目标 VMAF {} | {}",
         args.codec,
         if args.preset.trim().is_empty() {
             format!("{}（默认）", default_preset(&args.codec))
@@ -173,7 +185,8 @@ fn main() -> Result<()> {
             args.preset.clone()
         },
         args.model,
-        args.threshold
+        args.threshold,
+        if xpsnr { "VMAF+XPSNR" } else { "仅 VMAF" }
     );
 
     let cfg = SearchConfig {
@@ -192,12 +205,59 @@ fn main() -> Result<()> {
         bitrate_max: args.bitrate_max,
         max_iter: args.max_iter,
         parallel: args.parallel,
+        xpsnr,
         cancel: None,
     };
 
     if args.dry_run {
+        cfg.validate()?;
         let meta = autovmaftarget::probe_video(&cfg.ffprobe, &cfg.input)?;
         println!("视频   : {}", video_line(&meta, args.bitrate_max));
+
+        let clip = autovmaftarget::effective_clip(&meta, cfg.clip);
+        if (clip - cfg.clip).abs() > 1e-9 {
+            println!(
+                "片段   : {:.1}s → {:.1}s（视频仅 {:.1}s，自动缩短）",
+                cfg.clip, clip, meta.duration
+            );
+        }
+        let mut dry_cfg = cfg.clone();
+        dry_cfg.clip = clip;
+
+        let plan = autovmaftarget::sampling_plan(&dry_cfg, &meta)?;
+        for note in &plan.skipped {
+            println!("{note}");
+        }
+        if plan.times.is_empty() {
+            bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
+        }
+        println!("\n采样计划（{} 段 × {:.1}s）", plan.times.len(), clip);
+        for (i, (label, start)) in plan.times.iter().enumerate() {
+            println!(
+                "  {}. {:<12} {} ~ {}",
+                i + 1,
+                label,
+                autovmaftarget::fmt_time(*start),
+                autovmaftarget::fmt_time(*start + clip)
+            );
+        }
+
+        let rates = autovmaftarget::bitrate_plan(&dry_cfg, &meta)?;
+        println!(
+            "\n码率候选（{} 档）: {}",
+            rates.rates.len(),
+            rates
+                .rates
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join(" → ")
+        );
+        println!(
+            "上限 {} / 下限 {} kbps | 目标 VMAF {} | 模型 {}",
+            rates.cap, rates.floor, cfg.threshold, cfg.model
+        );
+        println!("\n--dry-run：以上只是计划，未执行任何编码。");
         return Ok(());
     }
 
@@ -217,8 +277,12 @@ fn main() -> Result<()> {
     println!("\n===== 结果 =====");
     println!("CSV: {}", out.display());
     for r in &rows {
+        let x = match r.xpsnr {
+            Some(x) => format!(", XPSNR {x:.3}"),
+            None => String::new(),
+        };
         println!(
-            "  {:>12}: {} kbps (VMAF {:.3}, {})",
+            "  {:>12}: {} kbps (VMAF {:.3}{x}, {})",
             r.label,
             r.kbps,
             r.vmaf,
@@ -226,8 +290,11 @@ fn main() -> Result<()> {
         );
     }
     match global_recommendation(&rows) {
-        Some(best) => println!("全局建议码率 (覆盖全部样本): {best} kbps"),
+        Some(best) => println!("全局建议码率（取达标片段的最大值）: {best} kbps"),
         None => println!("所有样本均未达标；请提高 --bitrate-max 或降低 --threshold"),
+    }
+    if let Some(warn) = autovmaftarget::recommendation_caveat(&rows) {
+        println!("{warn}");
     }
     Ok(())
 }
