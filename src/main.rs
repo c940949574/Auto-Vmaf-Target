@@ -63,6 +63,10 @@ struct Args {
     #[arg(long, default_value_t = 7)]
     max_iter: usize,
 
+    /// 并行度（仅 CPU 软件编码器生效；0 = 自动，硬件编码固定串行）
+    #[arg(long, default_value_t = 0)]
+    parallel: usize,
+
     /// 输出 CSV 路径
     #[arg(long)]
     out: Option<PathBuf>,
@@ -117,6 +121,8 @@ fn main() -> Result<()> {
         bitrate_min: args.bitrate_min,
         bitrate_max: args.bitrate_max,
         max_iter: args.max_iter,
+        parallel: args.parallel,
+        cancel: None,
     };
 
     if args.dry_run {
@@ -131,7 +137,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let (meta, rows) = run_search(&cfg, |s| println!("{s}"), |_| {})?;
+    let outcome = run_search(&cfg, |s| println!("{s}"), |_| {})?;
+    let (meta, rows) = (outcome.meta, outcome.rows);
+    if outcome.cancelled {
+        println!("已停止，保留 {} 段已完成结果", rows.len());
+    }
     println!(
         "\n视频   : {}x{} | {:.3}fps | {}",
         meta.width,

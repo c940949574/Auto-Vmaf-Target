@@ -4,6 +4,8 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub const FFMPEG_CANDIDATES: &[&str] = &[
@@ -39,10 +41,17 @@ pub struct Meta {
     pub fps: f64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum EncoderKind {
+    Hardware,
+    Software,
+}
+
 #[derive(Clone, Debug)]
 pub struct EncoderInfo {
     pub name: String,
     pub label: String,
+    pub kind: EncoderKind,
     pub usable: bool,
     pub note: String,
 }
@@ -70,6 +79,52 @@ pub struct SearchConfig {
     pub bitrate_min: Option<u32>,
     pub bitrate_max: Option<u32>,
     pub max_iter: usize,
+    /// 并行度；0 = 自动。仅软件编码器生效，硬件编码固定串行。
+    pub parallel: usize,
+    /// 外部取消标志
+    pub cancel: Option<Arc<AtomicBool>>,
+}
+
+#[derive(Debug)]
+pub struct CancelledError;
+
+impl std::fmt::Display for CancelledError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "已取消")
+    }
+}
+
+impl std::error::Error for CancelledError {}
+
+pub struct SearchOutcome {
+    pub meta: Meta,
+    pub rows: Vec<Row>,
+    pub cancelled: bool,
+}
+
+fn is_cancelled(cfg: &SearchConfig) -> bool {
+    cfg.cancel
+        .as_ref()
+        .map(|c| c.load(Ordering::Relaxed))
+        .unwrap_or(false)
+}
+
+pub fn auto_parallel() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| (n.get() / 4).clamp(1, 4))
+        .unwrap_or(1)
+}
+
+pub fn effective_parallel(cfg: &SearchConfig) -> usize {
+    let is_sw = matches!(encoder_kind_of(&cfg.codec), EncoderKind::Software);
+    if !is_sw {
+        return 1;
+    }
+    if cfg.parallel == 0 {
+        auto_parallel()
+    } else {
+        cfg.parallel.clamp(1, 16)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -213,6 +268,16 @@ pub fn recommend_model(width: u32, height: u32, fps: f64) -> &'static str {
 }
 
 pub fn encoder_label(name: &str) -> String {
+    match name {
+        "libx264" => return "H.264 · x264 (CPU)".into(),
+        "libx265" => return "HEVC · x265 (CPU)".into(),
+        "libsvtav1" => return "AV1 · SVT-AV1 (CPU)".into(),
+        "libaom-av1" => return "AV1 · libaom (CPU)".into(),
+        "librav1e" => return "AV1 · rav1e (CPU)".into(),
+        "libvpx-vp9" => return "VP9 · libvpx (CPU)".into(),
+        "libvvenc" => return "H.266 · vvenc (CPU)".into(),
+        _ => {}
+    }
     let (codec, backend) = name.split_once('_').unwrap_or((name, ""));
     let c = match codec {
         "av1" => "AV1",
@@ -239,6 +304,28 @@ pub fn is_hw_encoder(name: &str) -> bool {
         .iter()
         .any(|c| name.starts_with(&format!("{c}_")))
         && HW_BACKENDS.iter().any(|b| name.ends_with(b))
+}
+
+pub const SW_ENCODERS: &[&str] = &[
+    "libx264",
+    "libx265",
+    "libsvtav1",
+    "libaom-av1",
+    "librav1e",
+    "libvpx-vp9",
+    "libvvenc",
+];
+
+pub fn is_software_encoder(name: &str) -> bool {
+    SW_ENCODERS.contains(&name)
+}
+
+pub fn encoder_kind_of(name: &str) -> EncoderKind {
+    if is_software_encoder(name) {
+        EncoderKind::Software
+    } else {
+        EncoderKind::Hardware
+    }
 }
 
 fn run_cmd(cmd: &mut Command) -> Result<Output> {
@@ -381,20 +468,29 @@ pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
         Err(_) => return Vec::new(),
     };
     let text = String::from_utf8_lossy(&out.stdout);
-    let mut names: Vec<String> = Vec::new();
+    let mut names: Vec<(String, EncoderKind)> = Vec::new();
     for line in text.lines() {
         let f: Vec<&str> = line.split_whitespace().collect();
         if f.len() >= 2 {
             let name = f[1];
-            if is_hw_encoder(name) && !names.iter().any(|n| n == name) {
-                names.push(name.to_string());
+            let kind = if is_hw_encoder(name) {
+                Some(EncoderKind::Hardware)
+            } else if is_software_encoder(name) {
+                Some(EncoderKind::Software)
+            } else {
+                None
+            };
+            if let Some(k) = kind {
+                if !names.iter().any(|(n, _)| n == name) {
+                    names.push((name.to_string(), k));
+                }
             }
         }
     }
 
     names
         .into_iter()
-        .map(|name| {
+        .map(|(name, kind)| {
             let mut cmd = Command::new(ffmpeg);
             cmd.args([
                 "-hide_banner",
@@ -419,10 +515,13 @@ pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
                 .unwrap_or(false);
             EncoderInfo {
                 label: encoder_label(&name),
+                kind,
                 note: if ok {
                     String::new()
-                } else {
+                } else if kind == EncoderKind::Hardware {
                     "硬件不支持或驱动不可用".into()
+                } else {
+                    "构建缺少该编码器".into()
                 },
                 usable: ok,
                 name,
@@ -620,6 +719,68 @@ fn evaluate(
     Ok(score)
 }
 
+/// 并行评估一批独立码率点；单点失败会中止整批。
+#[allow(clippy::too_many_arguments)]
+fn eval_points(
+    cfg: &SearchConfig,
+    meta: &Meta,
+    ref_clip: &Path,
+    tag: u32,
+    work: &Path,
+    cache: &HashMap<u32, f64>,
+    points: &[u32],
+    parallel: usize,
+    log: &dyn Fn(&str),
+) -> Result<Vec<(u32, f64)>> {
+    let todo: Vec<u32> = points
+        .iter()
+        .copied()
+        .filter(|p| !cache.contains_key(p))
+        .collect();
+    if todo.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parallel = parallel.max(1);
+    let mut out = Vec::new();
+    for chunk in todo.chunks(parallel) {
+        if is_cancelled(cfg) {
+            return Err(CancelledError.into());
+        }
+        let results: Vec<Result<(u32, f64)>> = std::thread::scope(|s| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|&kbps| {
+                    s.spawn(move || -> Result<(u32, f64)> {
+                        let enc = work.join(format!("enc_{tag}_{kbps}.mkv"));
+                        encode_clip(cfg, ref_clip, kbps, &enc)?;
+                        let score = measure_vmaf(
+                            &cfg.ffmpeg,
+                            ref_clip,
+                            &enc,
+                            meta.fps,
+                            work,
+                            &format!("{tag}_{kbps}"),
+                            &cfg.model,
+                        )?;
+                        let _ = fs::remove_file(&enc);
+                        Ok((kbps, score))
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or_else(|_| Err(anyhow!("编码线程异常退出"))))
+                .collect()
+        });
+        for r in results {
+            let (k, s) = r?;
+            log(&format!("{k:>6} kbps -> VMAF {s:.2}"));
+            out.push((k, s));
+        }
+    }
+    Ok(out)
+}
+
 fn search_one(
     cfg: &SearchConfig,
     meta: &Meta,
@@ -650,11 +811,18 @@ fn search_one(
     let mut cache: HashMap<u32, f64> = HashMap::new();
     let mut trials: Vec<(u32, f64)> = Vec::new();
 
+    let parallel = effective_parallel(cfg);
     let mut found: Option<u32> = None;
-    for &r in &rates {
-        let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, r, log)?;
-        if s >= cfg.threshold {
-            found = Some(r);
+    for chunk in rates.chunks(parallel) {
+        let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, chunk, parallel, log)?;
+        for &(k, s) in &res {
+            cache.insert(k, s);
+            trials.push((k, (s * 1000.0).round() / 1000.0));
+            if found.is_none() && s >= cfg.threshold {
+                found = Some(k);
+            }
+        }
+        if found.is_some() {
             break;
         }
     }
@@ -674,6 +842,9 @@ fn search_one(
     };
     if idx == 0 {
         while lo >= 50 && lo < hi {
+            if is_cancelled(cfg) {
+                return Err(CancelledError.into());
+            }
             let s = evaluate(
                 cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, lo, log,
             )?;
@@ -690,6 +861,9 @@ fn search_one(
     }
 
     for _ in 0..cfg.max_iter {
+        if is_cancelled(cfg) {
+            return Err(CancelledError.into());
+        }
         if hi <= lo || hi - lo <= (hi as f64 * 0.02).max(50.0) as u32 {
             break;
         }
@@ -740,7 +914,7 @@ fn search_one(
     Ok((best, cache[&best], trials))
 }
 
-pub fn run_search<F, G>(cfg: &SearchConfig, log: F, progress: G) -> Result<(Meta, Vec<Row>)>
+pub fn run_search<F, G>(cfg: &SearchConfig, log: F, progress: G) -> Result<SearchOutcome>
 where
     F: Fn(&str),
     G: Fn(f32),
@@ -795,7 +969,12 @@ where
     let total = times.len();
     let work = tempfile::tempdir().context("创建临时目录失败")?;
     let mut rows = Vec::new();
+    let mut cancelled = false;
     for (i, (label, start)) in times.iter().enumerate() {
+        if is_cancelled(&cfg) {
+            cancelled = true;
+            break;
+        }
         log(&format!(
             "\n[{}/{}] {} @ {}",
             i + 1,
@@ -809,29 +988,43 @@ where
         log("  切无损中间片段…");
         make_ref_clip(&cfg, *start, &ref_clip)?;
 
-        let (kbps, vmaf, trials) =
-            search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), &log)?;
-        let pass = vmaf >= cfg.threshold;
-        log(&format!(
-            "  => {} {} kbps, VMAF {:.2}",
-            if pass { "达标" } else { "未达标" },
-            kbps,
-            vmaf
-        ));
-        rows.push(Row {
-            clip: i + 1,
-            label: label.clone(),
-            start: *start,
-            end: *start + cfg.clip,
-            kbps,
-            model: cfg.model.clone(),
-            vmaf,
-            pass,
-            trials,
-        });
-        progress((i + 1) as f32 / total as f32);
+        match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), &log) {
+            Ok((kbps, vmaf, trials)) => {
+                let pass = vmaf >= cfg.threshold;
+                log(&format!(
+                    "  => {} {} kbps, VMAF {:.2}",
+                    if pass { "达标" } else { "未达标" },
+                    kbps,
+                    vmaf
+                ));
+                rows.push(Row {
+                    clip: i + 1,
+                    label: label.clone(),
+                    start: *start,
+                    end: *start + cfg.clip,
+                    kbps,
+                    model: cfg.model.clone(),
+                    vmaf,
+                    pass,
+                    trials,
+                });
+                progress((i + 1) as f32 / total as f32);
+            }
+            Err(e) if e.downcast_ref::<CancelledError>().is_some() => {
+                cancelled = true;
+                break;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    Ok((meta, rows))
+    if cancelled {
+        log("已停止：保留已完成片段的结果");
+    }
+    Ok(SearchOutcome {
+        meta,
+        rows,
+        cancelled,
+    })
 }
 
 pub fn global_recommendation(rows: &[Row]) -> Option<u32> {

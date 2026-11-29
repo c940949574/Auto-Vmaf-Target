@@ -6,6 +6,8 @@ use eframe::egui;
 use std::fs::File;
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 
 enum Ev {
@@ -19,7 +21,11 @@ enum Ev {
     },
     Log(String),
     Progress(f32),
-    Done(Vec<Row>, Meta),
+    Done {
+        rows: Vec<Row>,
+        meta: Meta,
+        cancelled: bool,
+    },
     Error(String),
 }
 
@@ -42,8 +48,10 @@ struct App {
     preset: String,
     tune: String,
     max_iter: usize,
+    parallel: usize,
     bitrate_min: u32,
     bitrate_max: u32,
+    cancel: Arc<AtomicBool>,
     running: bool,
     progress: f32,
     log: Vec<String>,
@@ -144,8 +152,10 @@ impl App {
             preset: "p6".to_string(),
             tune: "hq".to_string(),
             max_iter: 7,
+            parallel: 0,
             bitrate_min: 0,
             bitrate_max: 0,
+            cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             progress: 0.0,
             log: Vec::new(),
@@ -222,8 +232,11 @@ impl App {
             bitrate_min: (self.bitrate_min > 0).then_some(self.bitrate_min),
             bitrate_max: (self.bitrate_max > 0).then_some(self.bitrate_max),
             max_iter: self.max_iter,
+            parallel: self.parallel,
+            cancel: Some(self.cancel.clone()),
         };
 
+        self.cancel.store(false, Ordering::Relaxed);
         self.running = true;
         self.progress = 0.0;
         self.log.clear();
@@ -243,8 +256,12 @@ impl App {
                 },
             );
             match res {
-                Ok((meta, rows)) => {
-                    let _ = tx.send(Ev::Done(rows, meta));
+                Ok(o) => {
+                    let _ = tx.send(Ev::Done {
+                        rows: o.rows,
+                        meta: o.meta,
+                        cancelled: o.cancelled,
+                    });
                 }
                 Err(e) => {
                     let _ = tx.send(Ev::Error(format!("{e:#}")));
@@ -320,11 +337,19 @@ impl App {
                 }
                 Ev::Log(s) => self.log.push(s),
                 Ev::Progress(p) => self.progress = p,
-                Ev::Done(rows, meta) => {
-                    self.rows = rows;
+                Ev::Done {
+                    rows,
+                    meta,
+                    cancelled,
+                } => {
                     self.meta = Some(meta);
+                    self.rows = rows;
                     self.running = false;
-                    self.progress = 1.0;
+                    if cancelled {
+                        self.log.push("已停止搜索，保留已完成结果".into());
+                    } else {
+                        self.progress = 1.0;
+                    }
                 }
                 Ev::Error(e) => {
                     self.log.push(format!("错误: {e}"));
@@ -500,6 +525,23 @@ impl eframe::App for App {
                     ui.add(egui::DragValue::new(&mut self.max_iter).range(1..=12));
                 });
                 ui.horizontal(|ui| {
+                    let is_sw = self
+                        .encoders
+                        .get(self.enc_idx)
+                        .map(|e| e.kind == autovmaftarget::EncoderKind::Software)
+                        .unwrap_or(false);
+                    ui.label("并行度");
+                    ui.add_enabled(
+                        is_sw,
+                        egui::DragValue::new(&mut self.parallel).range(0..=16),
+                    );
+                    ui.label(if is_sw {
+                        "0 = 自动（仅 CPU 编码生效）"
+                    } else {
+                        "硬件编码固定串行"
+                    });
+                });
+                ui.horizontal(|ui| {
                     ui.label("码率下限 kbps");
                     ui.add(egui::DragValue::new(&mut self.bitrate_min).range(0..=200000));
                     ui.label("上限 kbps");
@@ -526,6 +568,10 @@ impl eframe::App for App {
                     .clicked()
                 {
                     self.export_csv();
+                }
+                if self.running && ui.button("停止").clicked() {
+                    self.cancel.store(true, Ordering::Relaxed);
+                    self.log.push("正在停止…（当前编码/比对会跑完再退出）".into());
                 }
                 if self.running {
                     ui.spinner();
