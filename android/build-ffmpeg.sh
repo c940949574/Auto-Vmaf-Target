@@ -110,14 +110,15 @@ PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion SvtAv1Enc 2>&1 |
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --libs SvtAv1Enc 2>&1 || true
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion libvmaf 2>&1 || true
 
+# libvmaf 内含 C++ 的 libsvm；用 clang++ 当 cc，configure 的链接测试会自动带 libc++
 if ! ./configure \
   --target-os=android --arch=aarch64 --cpu=armv8-a \
   --cross-prefix="$TOOLCHAIN/$HOST-" \
-  --cc="$CC" --cxx="$CXX" --nm="$TOOLCHAIN/llvm-nm" \
+  --cc="$CXX" --cxx="$CXX" --nm="$TOOLCHAIN/llvm-nm" \
   --sysroot="$SYSROOT" \
   --extra-cflags="-I$PREFIX/include -static" \
   --extra-ldflags="-L$PREFIX/lib -static" \
-  --extra-libs="-lm -lc++_static -lc++abi" \
+  --extra-libs="-lm" \
   --pkg-config="$(command -v pkg-config)" \
   --pkg-config-flags="--static" \
   --enable-static --disable-shared \
