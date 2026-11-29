@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo_wordmark_dark.png">
+    <img src="assets/logo_wordmark.png" alt="AutoVmafTarget" width="620">
+  </picture>
+</p>
+
 # AutoVmafTarget
 
 找出达到指定 VMAF 分数的**最低码率**，用来评估「这段视频压到多低还能看」。

@@ -801,10 +801,16 @@ impl App {
 }
 
 fn main() -> eframe::Result<()> {
+    let icon = egui::IconData {
+        rgba: include_bytes!("../../assets/icon_128.rgba").to_vec(),
+        width: 128,
+        height: 128,
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 820.0])
             .with_min_inner_size([720.0, 520.0])
+            .with_icon(icon)
             .with_resizable(true),
         ..Default::default()
     };
