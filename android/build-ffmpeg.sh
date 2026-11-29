@@ -74,6 +74,8 @@ cmake -S SVT-AV1-v2.3.0 -B svt-build \
   -DCMAKE_ANDROID_ARCH_ABI=arm64-v8a -DCMAKE_ANDROID_NDK="$NDK" \
   -DCMAKE_INSTALL_PREFIX="$PREFIX" \
   -DBUILD_SHARED_LIBS=OFF -DSVT_AV1_LTO=OFF
+# SVT-AV1 的构建脚本把 .a 直接写到源码树 Bin/RelWithDebInfo/，该目录默认不存在
+mkdir -p SVT-AV1-v2.3.0/Bin/RelWithDebInfo
 cmake --build svt-build -j"$(nproc)"
 cmake --install svt-build
 
