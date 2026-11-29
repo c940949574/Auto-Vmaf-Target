@@ -123,7 +123,7 @@ if ! ./configure \
   --enable-gpl --enable-version3 \
   --enable-libvmaf --enable-libsvtav1 \
   --enable-filter=xpsnr --enable-filter=ssim \
-  --enable-encoder=libsvtav1,libaom_av1 \
+  --enable-encoder=libsvtav1 \
   --enable-protocol=file --enable-demuxer=matroska,mov,flv \
   --enable-muxer=matroska,null; then
   echo "=== FFmpeg configure 失败，config.log 尾部 ==="
