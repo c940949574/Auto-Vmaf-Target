@@ -92,6 +92,18 @@ struct Args {
     #[arg(long)]
     out: Option<PathBuf>,
 
+    /// 搜索完成后，用建议码率把整片压一遍并测全片 VMAF/PSNR（默认不做）
+    #[arg(long)]
+    full: bool,
+
+    /// 整片输出路径（默认源文件同目录，自动避免覆盖）
+    #[arg(long)]
+    full_out: Option<PathBuf>,
+
+    /// 整片测量时每 N 帧取 1 帧
+    #[arg(long, default_value_t = 10)]
+    full_skip: u32,
+
     /// 只打印采样计划，不执行
     #[arg(long)]
     dry_run: bool,
@@ -320,6 +332,29 @@ fn main() -> Result<()> {
     }
     if let Some(warn) = autovmaftarget::recommendation_caveat(&rows) {
         println!("{warn}");
+    }
+
+    if args.full {
+        let kbps = match global_recommendation(&rows) {
+            Some(b) => b,
+            None => {
+                let plan = autovmaftarget::bitrate_plan(&cfg, &meta)?;
+                println!(
+                    "\n没有达标片段，整片压缩改用搜索上限 {} kbps（结果必然未达标）",
+                    plan.cap
+                );
+                plan.cap
+            }
+        };
+        let out = args
+            .full_out
+            .clone()
+            .unwrap_or_else(|| autovmaftarget::default_full_output(&cfg.input, &cfg.codec, kbps));
+        println!("\n===== 整片压缩 =====");
+        let report =
+            autovmaftarget::full_verify(&cfg, kbps, &out, args.full_skip, &|s| println!("{s}"))?;
+        println!("{}", report.summary());
+        println!("文件: {}", report.output.display());
     }
     Ok(())
 }

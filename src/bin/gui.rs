@@ -1,7 +1,7 @@
 use autovmaftarget::{
-    EncoderInfo, Meta, MetricSet, ModelInfo, Row, SearchConfig, default_preset, detect_encoders,
-    detect_metrics, detect_models, find_ffmpeg, global_recommendation, has_libvmaf, preset_choices,
-    probe_video, recommend_model, run_search, version_line,
+    EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, default_preset,
+    detect_encoders, detect_metrics, detect_models, find_ffmpeg, global_recommendation,
+    has_libvmaf, preset_choices, probe_video, recommend_model, run_search, version_line,
 };
 use eframe::egui;
 use std::fs::File;
@@ -28,6 +28,8 @@ enum Ev {
         meta: Meta,
         cancelled: bool,
     },
+    FullDone(Box<FullReport>),
+    FullErr(String),
     Error(String),
 }
 
@@ -63,10 +65,23 @@ struct App {
     progress: f32,
     log: Vec<String>,
     rows: Vec<Row>,
+    full_kbps: u32,
+    full_skip: u32,
+    full_running: bool,
+    full_report: Option<FullReport>,
     rx: Receiver<Ev>,
     tx: Sender<Ev>,
     /// 是否显示「编码器说明」窗口
     show_docs: bool,
+}
+
+/// 在资源管理器里定位文件。失败也不影响主流程。
+fn reveal_in_explorer(path: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let arg = format!("/select,\"{}\"", path.display());
+        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+    }
 }
 
 fn font_candidates() -> Vec<PathBuf> {
@@ -174,6 +189,10 @@ impl App {
             progress: 0.0,
             log: Vec::new(),
             rows: Vec::new(),
+            full_kbps: 0,
+            full_skip: 10,
+            full_running: false,
+            full_report: None,
             rx,
             show_docs: false,
             tx,
@@ -214,26 +233,18 @@ impl App {
         }
     }
 
-    fn start(&mut self) {
-        let Some(video) = self.video.clone() else {
-            self.log.push("先选择视频".into());
-            return;
-        };
-        let Some(enc) = self.encoders.get(self.enc_idx).cloned() else {
-            self.log.push("没有可用编码器".into());
-            return;
-        };
-        let Some(model) = self.models.get(self.model_idx).cloned() else {
-            self.log.push("没有可用模型".into());
-            return;
-        };
+    /// 按当前界面状态组出配置；缺视频/编码器/模型时返回 None
+    fn make_cfg(&self) -> Option<SearchConfig> {
+        let video = self.video.clone()?;
+        let enc = self.encoders.get(self.enc_idx).cloned()?;
+        let model = self.models.get(self.model_idx).cloned()?;
         let at: Vec<String> = self
             .at_text
             .split(',')
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
-        let cfg = SearchConfig {
+        Some(SearchConfig {
             input: video,
             ffmpeg: self.ffmpeg_path.clone(),
             ffprobe: self.ffprobe_path.clone(),
@@ -255,6 +266,13 @@ impl App {
                 ssim: self.m_ssim && self.metrics_avail.ssim,
             },
             cancel: Some(self.cancel.clone()),
+        })
+    }
+
+    fn start(&mut self) {
+        let Some(cfg) = self.make_cfg() else {
+            self.log.push("先选择视频、可用编码器和模型".into());
+            return;
         };
 
         self.cancel.store(false, Ordering::Relaxed);
@@ -286,6 +304,47 @@ impl App {
                 }
                 Err(e) => {
                     let _ = tx.send(Ev::Error(format!("{e:#}")));
+                }
+            }
+        });
+    }
+
+    /// 用当前码率把整片压一遍，再测全片 VMAF/PSNR
+    fn start_full(&mut self) {
+        let Some(cfg) = self.make_cfg() else {
+            self.log.push("先选择视频、可用编码器和模型".into());
+            return;
+        };
+        let kbps = self.full_kbps;
+        if kbps == 0 {
+            self.log
+                .push("整片码率为 0：先跑一次搜索，或手动填一个码率".into());
+            return;
+        }
+        let skip = self.full_skip.max(1);
+        let out = autovmaftarget::default_full_output(&cfg.input, &cfg.codec, kbps);
+        if out.exists() {
+            self.log
+                .push(format!("输出已存在，拒绝覆盖：{}", out.display()));
+            return;
+        }
+        self.full_running = true;
+        self.full_report = None;
+        self.log
+            .push(format!("开始整片压缩：{kbps} kbps，输出 {}", out.display()));
+
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let log_tx = tx.clone();
+            let logger = move |s: &str| {
+                let _ = log_tx.send(Ev::Log(s.to_string()));
+            };
+            match autovmaftarget::full_verify(&cfg, kbps, &out, skip, &logger) {
+                Ok(report) => {
+                    let _ = tx.send(Ev::FullDone(Box::new(report)));
+                }
+                Err(e) => {
+                    let _ = tx.send(Ev::FullErr(format!("{e:#}")));
                 }
             }
         });
@@ -380,11 +439,24 @@ impl App {
                     self.meta = Some(meta);
                     self.rows = rows;
                     self.running = false;
+                    // 整片压缩的默认码率跟着建议值走，用户可以再改
+                    if let Some(best) = global_recommendation(&self.rows) {
+                        self.full_kbps = best;
+                    }
                     if cancelled {
                         self.log.push("已停止搜索，保留已完成结果".into());
                     } else {
                         self.progress = 1.0;
                     }
+                }
+                Ev::FullDone(report) => {
+                    self.full_running = false;
+                    self.log.push(report.summary());
+                    self.full_report = Some(*report);
+                }
+                Ev::FullErr(e) => {
+                    self.full_running = false;
+                    self.log.push(format!("整片压缩失败: {e}"));
                 }
                 Ev::Error(e) => {
                     self.log.push(format!("错误: {e}"));
@@ -399,7 +471,7 @@ impl App {
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
-        if self.detecting || self.running {
+        if self.detecting || self.running || self.full_running {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
         }
 
@@ -749,6 +821,7 @@ impl eframe::App for App {
 
             ui.separator();
             ui.label("结果");
+            let mut pending_full = false;
             egui::ScrollArea::vertical()
                 .max_height(160.0)
                 .id_salt("results")
@@ -799,8 +872,57 @@ impl eframe::App for App {
                                     .color(egui::Color32::from_rgb(220, 150, 40)),
                             );
                         }
+
+                        ui.separator();
+                        ui.label("整片压缩（按建议码率压全片，再测全片 VMAF/PSNR）");
+                        let can_full = !self.running && !self.full_running && !self.rows.is_empty();
+                        let mut do_full = false;
+                        ui.horizontal(|ui| {
+                            ui.label("码率");
+                            ui.add(
+                                egui::DragValue::new(&mut self.full_kbps)
+                                    .range(0..=200000)
+                                    .suffix(" kbps"),
+                            );
+                            ui.label("抽样");
+                            ui.add(
+                                egui::DragValue::new(&mut self.full_skip)
+                                    .range(1..=60)
+                                    .suffix(" 帧取 1"),
+                            );
+                            if ui
+                                .add_enabled(can_full, egui::Button::new("整片压缩并测量"))
+                                .on_disabled_hover_text("先跑一次搜索出结果，且当前没有任务在跑")
+                                .clicked()
+                            {
+                                do_full = true;
+                            }
+                            if self.full_running {
+                                ui.spinner();
+                                ui.label("压缩 + 测量中…");
+                            }
+                        });
+                        if let Some(r) = &self.full_report {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(r.summary()).small().strong());
+                                if ui.small_button("打开所在文件夹").clicked() {
+                                    reveal_in_explorer(&r.output);
+                                }
+                            });
+                            ui.label(
+                                egui::RichText::new(r.output.display().to_string())
+                                    .small()
+                                    .weak(),
+                            );
+                        }
+                        if do_full {
+                            pending_full = true;
+                        }
                     }
                 });
+            if pending_full {
+                self.start_full();
+            }
 
             ui.separator();
             ui.label("日志");

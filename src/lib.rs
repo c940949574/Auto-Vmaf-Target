@@ -379,6 +379,8 @@ struct ProbeFormat {
 #[derive(Deserialize)]
 struct VmafLog {
     pooled_metrics: HashMap<String, MetricScore>,
+    #[serde(default)]
+    frames: Vec<serde_json::Value>,
 }
 
 #[derive(Deserialize)]
@@ -1184,7 +1186,186 @@ fn combine_psnr(y: Option<f64>, u: Option<f64>, v: Option<f64>) -> Option<f64> {
     }
 }
 
-/// 一次解码同时算 VMAF 和选定的附加指标。
+/// 整片压缩 + 全片测量的结果。
+#[derive(Clone, Debug)]
+pub struct FullReport {
+    pub source: PathBuf,
+    pub output: PathBuf,
+    /// 使用的目标码率
+    pub kbps: u32,
+    /// 输出文件换算出的实际平均码率
+    pub actual_kbps: u32,
+    pub out_bytes: u64,
+    pub duration: f64,
+    /// 测量时每多少帧取 1 帧
+    pub skip: u32,
+    /// 实际参与比较的帧数
+    pub frames: usize,
+    pub score: Score,
+}
+
+impl FullReport {
+    pub fn summary(&self) -> String {
+        let mut s = format!(
+            "整片 {} kbps（实际 {} kbps，{:.1} MB）{}",
+            self.kbps,
+            self.actual_kbps,
+            self.out_bytes as f64 / 1_048_576.0,
+            self.score.summary()
+        );
+        s.push_str(&format!(
+            " | 每 {} 帧取 1，共比较 {} 帧",
+            self.skip, self.frames
+        ));
+        s
+    }
+}
+
+/// 默认整片输出路径：源文件同目录，`<原名>_<编码器>_<码率>k.mkv`。
+/// 重名自动加序号，绝不覆盖已有文件。
+pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
+    let dir = src.parent().unwrap_or_else(|| Path::new("."));
+    let stem = src
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "output".to_string());
+    let tag = codec.replace(['/', '\\', ':'], "_");
+    let mut cand = dir.join(format!("{stem}_{tag}_{kbps}k.mkv"));
+    let mut n = 2;
+    while cand.exists() {
+        cand = dir.join(format!("{stem}_{tag}_{kbps}k-{n}.mkv"));
+        n += 1;
+    }
+    cand
+}
+
+/// 整片压缩：视频按给定码率重编，音频直接 copy。
+pub fn encode_full(cfg: &SearchConfig, kbps: u32, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
+    let tuning = tuning_args(&cfg.codec, &cfg.preset, &cfg.tune);
+    let no_tuning: Vec<String> = Vec::new();
+    let rc_full = rate_control_args(&cfg.codec, kbps);
+    let rc_bare = vec!["-b:v".to_string(), format!("{kbps}k")];
+
+    let build = |tuning: &[String], rc: &[String]| {
+        let mut cmd = Command::new(&cfg.ffmpeg);
+        cmd.arg("-hide_banner")
+            .arg("-nostdin")
+            .arg("-loglevel")
+            .arg("error")
+            .arg("-i")
+            .arg(&cfg.input)
+            .arg("-map")
+            .arg("0:v:0")
+            .arg("-map")
+            .arg("0:a?")
+            .arg("-c:v")
+            .arg(&cfg.codec);
+        cmd.args(tuning);
+        cmd.args(rc);
+        cmd.arg("-pix_fmt")
+            .arg("yuv420p")
+            .arg("-c:a")
+            .arg("copy")
+            .arg("-y")
+            .arg(out);
+        cmd
+    };
+
+    // 和 encode_clip 一样的降级顺序，避免某个封装器不认参数就整片失败
+    let mut attempts: Vec<(&[String], &[String])> = vec![(&tuning, &rc_full)];
+    if !tuning.is_empty() {
+        attempts.push((&no_tuning, &rc_full));
+    }
+    if rc_full != rc_bare {
+        attempts.push((&tuning, &rc_bare));
+        if !tuning.is_empty() {
+            attempts.push((&no_tuning, &rc_bare));
+        }
+    }
+    let mut last_err: Option<anyhow::Error> = None;
+    for (t, rc) in attempts {
+        let mut cmd = build(t, rc);
+        match run_cmd(&mut cmd) {
+            Ok(_) => {
+                log(&format!("整片输出 -> {}", out.display()));
+                return Ok(());
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow!("整片压缩失败：没有可用的参数组合")))
+}
+
+/// 用给定码率把整片压一遍，再对整片做 VMAF/PSNR 测量。
+/// `skip > 1` 时测量阶段每 skip 帧只取 1 帧（默认 10）。
+pub fn full_verify(
+    cfg: &SearchConfig,
+    kbps: u32,
+    out: &Path,
+    skip: u32,
+    log: &dyn Fn(&str),
+) -> Result<FullReport> {
+    if !cfg.input.is_file() {
+        bail!("输入文件不存在: {}", cfg.input.display());
+    }
+    if out.exists() {
+        bail!("输出路径已存在，拒绝覆盖: {}", out.display());
+    }
+    let meta = probe_video(&cfg.ffprobe, &cfg.input)?;
+    log(&format!(
+        "整片压缩：{} @ {} kbps，时长 {}",
+        cfg.codec,
+        kbps,
+        fmt_time(meta.duration)
+    ));
+    encode_full(cfg, kbps, out, log)?;
+
+    let out_bytes = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    let actual_kbps = if meta.duration > 0.0 {
+        ((out_bytes as f64 * 8.0 / meta.duration) / 1000.0).round() as u32
+    } else {
+        0
+    };
+    log(&format!(
+        "输出 {:.1} MB，实际平均 {} kbps，开始全片测量（每 {} 帧取 1 帧）…",
+        out_bytes as f64 / 1_048_576.0,
+        actual_kbps,
+        skip.max(1)
+    ));
+
+    let work = tempfile::tempdir().context("创建临时目录失败")?;
+    // 全片测量固定算 PSNR，其余跟随开关；XPSNR 整片代价较高，默认不开
+    let metrics = MetricSet {
+        xpsnr: false,
+        psnr: true,
+        ssim: cfg.metrics.ssim,
+    };
+    let (score, frames) = measure_full(
+        &cfg.ffmpeg,
+        &cfg.input,
+        out,
+        meta.fps,
+        work.path(),
+        "full",
+        &cfg.model,
+        metrics,
+        skip,
+    )?;
+    log(&format!("全片得分：{}（{} 帧）", score.summary(), frames));
+    Ok(FullReport {
+        source: cfg.input.clone(),
+        output: out.to_path_buf(),
+        kbps,
+        actual_kbps,
+        out_bytes,
+        duration: meta.duration,
+        skip: skip.max(1),
+        frames,
+        score,
+    })
+}
+
+/// 一次解码同时算 VMAF 和选定的附加指标（片段用，逐帧比较）。
 #[allow(clippy::too_many_arguments)]
 pub fn measure_quality(
     ffmpeg: &Path,
@@ -1196,6 +1377,47 @@ pub fn measure_quality(
     model: &str,
     metrics: MetricSet,
 ) -> Result<Score> {
+    measure_impl(ffmpeg, ref_clip, enc, fps, work, tag, model, metrics, 1).map(|(s, _)| s)
+}
+
+/// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
+#[allow(clippy::too_many_arguments)]
+pub fn measure_full(
+    ffmpeg: &Path,
+    src: &Path,
+    enc: &Path,
+    fps: f64,
+    work: &Path,
+    tag: &str,
+    model: &str,
+    metrics: MetricSet,
+    skip: u32,
+) -> Result<(Score, usize)> {
+    measure_impl(
+        ffmpeg,
+        src,
+        enc,
+        fps,
+        work,
+        tag,
+        model,
+        metrics,
+        skip.max(1),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn measure_impl(
+    ffmpeg: &Path,
+    ref_clip: &Path,
+    enc: &Path,
+    fps: f64,
+    work: &Path,
+    tag: &str,
+    model: &str,
+    metrics: MetricSet,
+    skip: u32,
+) -> Result<(Score, usize)> {
     let log_name = format!("vmaf_{tag}.json");
     let x_name = format!("xpsnr_{tag}.log");
     let s_name = format!("ssim_{tag}.log");
@@ -1225,8 +1447,14 @@ pub fn measure_quality(
     let n = extra.len() + 1;
     let dlabels: Vec<String> = (0..n).map(|i| format!("d{i}")).collect();
     let rlabels: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
+    // skip > 1 时先抽帧再比较：10 分钟 60fps 全帧比一遍太慢，默认每 10 帧取 1 帧
+    let decimate = if skip > 1 {
+        format!(",select='not(mod(n\\,{skip}))',setpts=N/FRAME_RATE/TB")
+    } else {
+        String::new()
+    };
     let prep = |input: &str, outs: &[String]| {
-        let base = format!("[{input}]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p");
+        let base = format!("[{input}]setpts=PTS-STARTPTS,fps={fps:.6},format=yuv420p{decimate}");
         if outs.len() == 1 {
             format!("{base}[{}]", outs[0])
         } else {
@@ -1292,12 +1520,16 @@ pub fn measure_quality(
     } else {
         None
     };
-    Ok(Score {
-        vmaf: vmaf_score,
-        xpsnr,
-        psnr,
-        ssim,
-    })
+    let frames = log.frames.len();
+    Ok((
+        Score {
+            vmaf: vmaf_score,
+            xpsnr,
+            psnr,
+            ssim,
+        },
+        frames,
+    ))
 }
 
 fn evaluate(
@@ -2059,6 +2291,25 @@ mod tests {
         let v = combine_psnr(Some(45.0), Some(35.0), Some(35.0)).unwrap();
         assert!(v > 35.0 && v < 45.0, "实际 {v}");
         assert_eq!(combine_psnr(None, None, None), None);
+    }
+
+    #[test]
+    fn test_default_full_output_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("fullout_t{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("rec.flv");
+        std::fs::write(&src, b"x").unwrap();
+
+        let first = default_full_output(&src, "av1_nvenc", 1500);
+        assert_eq!(first.file_name().unwrap(), "rec_av1_nvenc_1500k.mkv");
+
+        std::fs::write(&first, b"x").unwrap();
+        let second = default_full_output(&src, "av1_nvenc", 1500);
+        assert_eq!(second.file_name().unwrap(), "rec_av1_nvenc_1500k-2.mkv");
+        assert_ne!(first, second);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
