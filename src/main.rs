@@ -1,6 +1,7 @@
-use anyhow::{bail, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use autovmaftarget::{
-    default_preset, find_ffmpeg, global_recommendation, run_search, version_line, Row, SearchConfig,
+    default_preset, encoder_doc, encoder_label, find_ffmpeg, global_recommendation, run_search,
+    version_line, Row, SearchConfig, DOC_NAMES,
 };
 use clap::Parser;
 use std::fs::File;
@@ -13,7 +14,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 struct Args {
     /// 输入视频路径
     #[arg(short, long)]
-    input: PathBuf,
+    input: Option<PathBuf>,
+
+    /// 打印编码器说明；不给名字则列出全部内置说明
+    #[arg(long, value_name = "ENCODER", num_args = 0..=1, default_missing_value = "")]
+    doc: Option<String>,
 
     /// 显式指定 ffmpeg.exe 路径
     #[arg(long)]
@@ -83,6 +88,30 @@ fn stamp() -> u64 {
         .unwrap_or(0)
 }
 
+fn print_docs(which: &str) -> Result<()> {
+    let one = |name: &str| -> Result<()> {
+        let doc = encoder_doc(name)
+            .ok_or_else(|| anyhow!("没有 {name} 的说明；用 --doc 不带参数可列出全部"))?;
+        println!("{}  —  {}", name, encoder_label(name));
+        println!("  用途  : {}", doc.summary);
+        println!("  preset: {}", doc.preset);
+        println!("  码控  : {}", doc.rate);
+        println!("  优点  : {}", doc.pros);
+        println!("  限制  : {}", doc.cons);
+        println!("  文档  : {}\n", doc.url);
+        Ok(())
+    };
+
+    if which.trim().is_empty() {
+        println!("内置编码器说明（共 {} 个）\n", DOC_NAMES.len());
+        for name in DOC_NAMES {
+            one(name)?;
+        }
+        return Ok(());
+    }
+    one(which.trim())
+}
+
 fn write_csv(path: &PathBuf, rows: &[Row]) -> Result<()> {
     let mut f = File::create(path).with_context(|| format!("写入 {} 失败", path.display()))?;
     writeln!(f, "{}", Row::csv_header())?;
@@ -94,8 +123,18 @@ fn write_csv(path: &PathBuf, rows: &[Row]) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
-    if !args.input.is_file() {
-        bail!("输入文件不存在: {}", args.input.display());
+
+    if let Some(name) = &args.doc {
+        print_docs(name)?;
+        return Ok(());
+    }
+
+    let input = match &args.input {
+        Some(p) => p.clone(),
+        None => bail!("需要 -i/--input 指定视频；只想看编码器说明可用 --doc"),
+    };
+    if !input.is_file() {
+        bail!("输入文件不存在: {}", input.display());
     }
 
     let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
@@ -114,7 +153,7 @@ fn main() -> Result<()> {
     );
 
     let cfg = SearchConfig {
-        input: args.input.clone(),
+        input: input.clone(),
         ffmpeg,
         ffprobe,
         at: args.at.clone(),

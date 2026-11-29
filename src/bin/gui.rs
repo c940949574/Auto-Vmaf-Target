@@ -59,6 +59,8 @@ struct App {
     rows: Vec<Row>,
     rx: Receiver<Ev>,
     tx: Sender<Ev>,
+    /// 是否显示「编码器说明」窗口
+    show_docs: bool,
 }
 
 fn font_candidates() -> Vec<PathBuf> {
@@ -162,6 +164,7 @@ impl App {
             log: Vec::new(),
             rows: Vec::new(),
             rx,
+            show_docs: false,
             tx,
         }
     }
@@ -486,6 +489,13 @@ impl eframe::App for App {
                             .push(format!("编码器切换为 {}，preset 重置为 {}", e.name, if d.is_empty() { "（该编码器无 preset）" } else { d }));
                     }
                 }
+                if ui
+                    .button("说明")
+                    .on_hover_text("查看每个编码器的用途、preset 语义与限制")
+                    .clicked()
+                {
+                    self.show_docs = true;
+                }
             });
 
             ui.horizontal(|ui| {
@@ -718,6 +728,62 @@ impl eframe::App for App {
                     }
                 });
         });
+
+        self.docs_window(ctx);
+    }
+}
+
+impl App {
+    /// 编码器说明窗口：列出当前探测到的每个编码器，附用途/preset 语义/码控/优缺点/文档链接。
+    fn docs_window(&mut self, ctx: &egui::Context) {
+        if !self.show_docs {
+            return;
+        }
+        let mut open = true;
+        egui::Window::new("编码器说明")
+            .open(&mut open)
+            .default_width(620.0)
+            .default_height(520.0)
+            .resizable(true)
+            .vscroll(false)
+            .show(ctx, |ui| {
+                ui.label(
+                    egui::RichText::new("灰字为型号，右侧链接指向 ffmpeg wiki / 官方文档")
+                        .small()
+                        .weak(),
+                );
+                ui.separator();
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        let mut shown = 0;
+                        for e in &self.encoders {
+                            let Some(doc) = autovmaftarget::encoder_doc(&e.name) else {
+                                continue;
+                            };
+                            shown += 1;
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.strong(&e.label);
+                                ui.weak(&e.name);
+                                if !e.usable {
+                                    ui.colored_label(egui::Color32::GRAY, "不可用");
+                                }
+                                ui.hyperlink_to("文档", doc.url);
+                            });
+                            ui.label(doc.summary);
+                            ui.label(format!("preset：{}", doc.preset));
+                            ui.label(format!("码控：{}", doc.rate));
+                            ui.label(format!("优点：{}", doc.pros));
+                            ui.label(format!("限制：{}", doc.cons));
+                            ui.separator();
+                        }
+                        if shown == 0 {
+                            ui.weak("尚未检测到编码器");
+                        }
+                    });
+            });
+        self.show_docs = open;
     }
 }
 

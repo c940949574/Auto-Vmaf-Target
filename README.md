@@ -68,7 +68,8 @@ AutoVmafTarget.exe -i "D:\video.mp4"
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `-i, --input` | 必填 | 输入视频 |
+| `-i, --input` | 必填（除 `--doc`） | 输入视频 |
+| `--doc [ENCODER]` | — | 打印编码器说明；不带名字列出全部 |
 | `--ffmpeg` | 自动 | 指定 ffmpeg.exe |
 | `--codec` | `av1_nvenc` | 硬件编码器 |
 | `--threshold` | `95` | 目标 VMAF |
@@ -107,6 +108,15 @@ AutoVmafTarget.exe -i "D:\video.mp4"
 | `*_vaapi` / `*_mf` / `*_vulkan` / `*_d3d12va` | 无 | 不传预设，走编码器自身默认 |
 
 若某构建不认这组预设参数，编码失败后会自动去掉预设重试一次，不会让整轮搜索直接失败。
+
+### 编码器说明
+
+每个编码器的用途、preset 语义、码控方式、优缺点和文档链接都已内置，不用再去翻 ffmpeg 文档：
+
+- **GUI**：编码器下拉框右侧的「说明」按钮，打开窗口逐条列出当前探测到的编码器
+- **CLI**：`AutoVmafTarget.exe --doc` 列出全部 28 个；`AutoVmafTarget.exe --doc av1_qsv` 只看一个
+
+说明存放在 `src/docs.rs`，按后端归类（NVENC / QSV / AMF / VAAPI / MF / Vulkan / D3D12VA 各一份，AV1/HEVC/H.264 共用），软件编码器逐个写。文档里的参数名和取值是用本机 `ffmpeg -h encoder=<name>` 核对过的。
 
 ## 并行与停止
 
