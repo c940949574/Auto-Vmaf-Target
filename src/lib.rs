@@ -2084,8 +2084,8 @@ where
         log("判定指标含 SSIM，已自动启用 SSIM 计算");
         cfg.metrics.ssim = true;
     }
-    // 实测：5s 片段的 NVENC VBR 速率控制不收敛（目标 900k 压出 596k、QP 反而更高），
-    // 二分会被这种非单调拖偏。10s 起行为正常，这里只提示不拦截。
+    // 实测：≤5s 片段上 NVENC 的 VBR 不收敛（目标 900k 只出 596k，QP 反而更高，
+    // VMAF 倒挂）；10s 起 QP 单调，30s 码率才贴合目标。这里只提示不拦截。
     if cfg.clip < 8.0 && is_hw_encoder(&cfg.codec) {
         log(&format!(
             "注意：片段仅 {:.1}s，硬件编码器在短片段上 VBR 可能不收敛（目标码率更高、实际输出反而更低），\
