@@ -95,6 +95,8 @@ pub struct App {
     full_keep: bool,
     /// 搜索出达标码率后，自动用它压全片
     auto_full: bool,
+    /// 全片压缩完成后自动对成品做全片测量
+    auto_measure: bool,
     /// 最近一次压缩成品路径（不保留时指向临时目录里的文件）
     full_out: Option<PathBuf>,
     /// 不保留时的临时目录，按住以便测量阶段还能读到文件
@@ -408,6 +410,7 @@ impl App {
             full_out_dir: None,
             full_keep: true,
             auto_full: false,
+            auto_measure: false,
             full_out: None,
             full_temp: None,
             full_encoding: false,
@@ -979,6 +982,11 @@ impl App {
                 Ev::AudioEncoded(out) => {
                     self.audio_busy = false;
                     self.log.push(format!("音频压缩完成 -> {}", out.display()));
+                    self.full_out = Some(out);
+                    // 纯音频输入没有原片画面，量不了 VMAF/PSNR
+                    if self.auto_measure && self.video.is_some() {
+                        self.start_full_measure();
+                    }
                 }
                 Ev::Log(s) => self.log.push(s),
                 Ev::Progress(p) => self.progress = p,
@@ -1016,6 +1024,9 @@ impl App {
                     self.full_encoding = false;
                     self.log.push(format!("全片压缩完成 -> {}", out.display()));
                     self.full_out = Some(out);
+                    if self.auto_measure {
+                        self.start_full_measure();
+                    }
                 }
                 Ev::FullMeasured(report) => {
                     self.full_measuring = false;
@@ -1747,6 +1758,10 @@ impl eframe::App for App {
             ui.checkbox(&mut self.auto_full, "搜索出达标码率后自动压全片")
                 .on_hover_text(
                     "搜索一结束就用建议码率开始全片压缩；没有达标片段时不启动，也不会覆盖已有成品",
+                );
+            ui.checkbox(&mut self.auto_measure, "压完全片后自动测量")
+                .on_hover_text(
+                    "全片压缩一结束就对成品测 VMAF/PSNR，不用再点「全片测量」；手动测量仍可用",
                 );
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.full_keep, "输出压缩后全片")
