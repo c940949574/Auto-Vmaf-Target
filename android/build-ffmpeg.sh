@@ -110,15 +110,17 @@ PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion SvtAv1Enc 2>&1 |
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --libs SvtAv1Enc 2>&1 || true
 PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" pkg-config --modversion libvmaf 2>&1 || true
 
-# libvmaf 内含 C++ 的 libsvm；用 clang++ 当 cc，configure 的链接测试会自动带 libc++
+# libvmaf 内含 C++ 的 libsvm，必须链接 NDK 的 libc++；
+# -lc++_static 这个短名在 NDK sysroot 下解析不到，直接给静态库绝对路径。
+CXX_LIB_DIR="$SYSROOT/usr/lib/aarch64-linux-android"
 if ! ./configure \
   --target-os=android --arch=aarch64 --cpu=armv8-a \
   --cross-prefix="$TOOLCHAIN/$HOST-" \
-  --cc="$CXX" --cxx="$CXX" --nm="$TOOLCHAIN/llvm-nm" \
+  --cc="$CC" --cxx="$CXX" --nm="$TOOLCHAIN/llvm-nm" \
   --sysroot="$SYSROOT" \
   --extra-cflags="-I$PREFIX/include -static" \
   --extra-ldflags="-L$PREFIX/lib -static" \
-  --extra-libs="-lm" \
+  --extra-libs="-lm $CXX_LIB_DIR/libc++_static.a $CXX_LIB_DIR/libc++abi.a" \
   --pkg-config="$(command -v pkg-config)" \
   --pkg-config-flags="--static" \
   --enable-static --disable-shared \
