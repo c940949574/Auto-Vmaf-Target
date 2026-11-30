@@ -14,3 +14,5 @@ dist/
 /android/prefix
 /android/*.tar.gz
 /android/*.tar.xz
+# ffmpeg 交叉编译产物（由 android-ffmpeg CI 产出，不进 git）
+/android/jniLibs/*/*.so
