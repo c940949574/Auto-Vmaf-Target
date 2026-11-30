@@ -78,6 +78,7 @@ jobs:
           # 固定 alias/密码的临时 debug keystore；签名只用于本机验证
           keytool -genkeypair -keystore /tmp/avmt-debug.keystore \
             -storepass android -keypass android -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 \
             -dname "CN=Android Debug,O=Android,C=US" -validity 10000 >/dev/null 2>&1
           "$BT/apksigner" sign --ks /tmp/avmt-debug.keystore \
             --ks-pass pass:android --key-pass pass:android "$OUT.aligned"
