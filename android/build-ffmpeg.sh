@@ -121,7 +121,7 @@ if ! ./configure \
   --sysroot="$SYSROOT" \
   --extra-cflags="-I$PREFIX/include" \
   --extra-ldflags="-L$PREFIX/lib" \
-  --extra-libs="-lm $CXX_LIB_DIR/libc++_static.a $CXX_LIB_DIR/libc++abi.a" \
+  --extra-libs="-lm -lc++_shared" \
   --pkg-config="$(command -v pkg-config)" \
   --pkg-config-flags="--static" \
   --enable-static --disable-shared \
@@ -145,4 +145,6 @@ fi
 # Android 只允许从 nativeLibraryDir 执行代码，assets/filesDir + chmod 在 10+ 已失效。
 cp ffmpeg "$OUT/libffmpeg.so"
 cp ffprobe "$OUT/libffprobe.so"
+# libvmaf 的 libsvm 依赖 libc++，用动态链接就必须在 APK 里带上它
+cp "$CXX_LIB_DIR/libc++_shared.so" "$OUT/libc++_shared.so"
 ls -lh "$OUT"
