@@ -121,7 +121,8 @@ if ! ./configure \
   --target-os=android --arch=aarch64 --cpu=armv8-a \
   --cross-prefix="$TOOLCHAIN/$HOST-" \
   --cc="$CC" --cxx="$CXX" --nm="$TOOLCHAIN/llvm-nm" \
-  --ar="$TOOLCHAIN/llvm-ar" --strip="$TOOLCHAIN/llvm-strip" \
+  --ar="$TOOLCHAIN/llvm-ar" --ranlib="$TOOLCHAIN/llvm-ranlib" \
+  --strip="$TOOLCHAIN/llvm-strip" \
   --sysroot="$SYSROOT" \
   --extra-cflags="-I$PREFIX/include" \
   --extra-ldflags="-L$PREFIX/lib" \
