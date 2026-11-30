@@ -5,6 +5,10 @@ on:
     branches: [main, master]
   workflow_dispatch:
 
+permissions:
+  contents: read
+  actions: read  # 需要下载 android-ffmpeg workflow 的 artifact
+
 jobs:
   apk:
     runs-on: ubuntu-latest
@@ -38,6 +42,48 @@ jobs:
       - name: Build APK (debug signed)
         working-directory: android
         run: cargo apk build --target aarch64-linux-android
+
+      # ffmpeg 交叉编译要 1+ 小时且很少变动，单独在 android-ffmpeg.yml 里
+      # 手动触发。这里取最近一次成功的产物，注入进本 APK。
+      - name: Find last ffmpeg build
+        id: ffmpeg_run
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          RUN_ID=$(gh api "repos/${{ github.repository }}/actions/workflows/android-ffmpeg.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].id // empty')
+          if [ -z "$RUN_ID" ]; then echo "没有成功的 ffmpeg 构建，APK 将不含 ffmpeg"; fi
+          echo "run_id=$RUN_ID" >> "$GITHUB_OUTPUT"
+
+      - name: Fetch prebuilt ffmpeg libs
+        if: steps.ffmpeg_run.outputs.run_id != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: android-ffmpeg-arm64
+          run-id: ${{ steps.ffmpeg_run.outputs.run_id }}
+          path: /tmp/ffmpeg-libs
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Inject ffmpeg + resign
+        if: steps.ffmpeg_run.outputs.run_id != ''
+        run: |
+          set -euo pipefail
+          mkdir -p android/jniLibs/arm64-v8a
+          find /tmp/ffmpeg-libs -name '*.so' -exec cp {} android/jniLibs/arm64-v8a/ \;
+          BASE=$(ls android/target/debug/apk/*.apk | head -1)
+          OUT="android/target/debug/apk/AutoVmafTarget-android-full.apk"
+          python3 android/inject_ffmpeg_apk.py "$BASE" "$OUT.unsigned" android/jniLibs/arm64-v8a
+
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          "$BT/zipalign" -f -p 16 "$OUT.unsigned" "$OUT.aligned"
+          # 固定 alias/密码的临时 debug keystore；签名只用于本机验证
+          keytool -genkeypair -keystore /tmp/avmt-debug.keystore \
+            -storepass android -keypass android -alias androiddebugkey \
+            -dname "CN=Android Debug,O=Android,C=US" -validity 10000 >/dev/null 2>&1
+          "$BT/apksigner" sign --ks /tmp/avmt-debug.keystore \
+            --ks-pass pass:android --key-pass pass:android "$OUT.aligned"
+          "$BT/apksigner" verify "$OUT.aligned"
+          mv "$OUT.aligned" "$OUT"
+          ls -lh "$OUT"
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
