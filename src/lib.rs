@@ -8,6 +8,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
+pub mod android_media;
 pub mod docs;
 pub mod gui_app;
 pub use docs::{DOC_NAMES, EncoderDoc, encoder_doc};

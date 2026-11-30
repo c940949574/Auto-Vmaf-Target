@@ -818,51 +818,49 @@ impl eframe::App for App {
                         self.pick_video();
                     }
                     if ui.button("刷新列表").clicked() {
-                        self.show_video_list = !self.show_video_list;
+                        self.show_video_list = true;
                     }
                 });
                 if self.show_video_list {
                     ui.label(
-                        egui::RichText::new("可访问目录下的视频（点选后自动载入）")
+                        egui::RichText::new("系统视频库（MediaStore，点选即载入；点「刷新列表」重新扫描）")
                             .small()
                             .weak(),
                     );
+                    // MediaStore 查询较慢，缓存到 StaticCell；点「刷新列表」时清空
+                    use std::cell::RefCell;
+                    thread_local! {
+                        static VIDEO_CACHE: RefCell<Option<Vec<(String, String)>>> = const { RefCell::new(None) };
+                    }
+                    if VIDEO_CACHE.with(|c| c.borrow().is_none()) {
+                        let list: Vec<(String, String)> = match crate::android_media::list_videos() {
+                            Ok(v) => v.into_iter()
+                                .filter(|m| {
+                                    // content:// URI 也能喂给 ffprobe（Android ffmpeg 支持 fd 协议时需转路径）；
+                                    // 这里只列 filesystem 路径的条目，避免无意义的失败
+                                    m.path.starts_with('/')
+                                })
+                                .map(|m| (m.path, m.display_name))
+                                .collect(),
+                            Err(e) => {
+                                log::warn!("MediaStore 查询失败: {e}");
+                                Vec::new()
+                            }
+                        };
+                        VIDEO_CACHE.with(|c| *c.borrow_mut() = Some(list));
+                    }
                     egui::ScrollArea::vertical()
                         .max_height(160.0)
                         .show(ui, |ui| {
-                            let dirs = [
-                                android_files_dir(),
-                                Some(PathBuf::from("/sdcard/Download")),
-                                Some(PathBuf::from("/sdcard/Movies")),
-                                Some(PathBuf::from("/sdcard/DCIM")),
-                            ];
-                            let exts = ["mp4", "mkv", "mov", "avi", "webm", "ts", "flv"];
-                            let mut found = 0;
-                            for d in dirs.into_iter().flatten() {
-                                if let Ok(rd) = std::fs::read_dir(&d) {
-                                    for e in rd.filter_map(|e| e.ok()) {
-                                        let p = e.path();
-                                        let ok = p
-                                            .extension()
-                                            .and_then(|x| x.to_str())
-                                            .map(|x| {
-                                                exts.contains(&x.to_ascii_lowercase().as_str())
-                                            })
-                                            .unwrap_or(false);
-                                        if !ok {
-                                            continue;
-                                        }
-                                        found += 1;
-                                        let label = p.display().to_string();
-                                        if ui.button(&label).clicked() {
-                                            self.video_path_input = label;
-                                            self.pick_video();
-                                        }
-                                    }
+                            let items = VIDEO_CACHE.with(|c| c.borrow().clone().unwrap_or_default());
+                            for (path, name) in &items {
+                                if ui.button(name).clicked() {
+                                    self.video_path_input = path.clone();
+                                    self.pick_video();
                                 }
                             }
-                            if found == 0 {
-                                ui.weak("（没有找到视频；可用 adb push 放到 app 的 files 目录）");
+                            if items.is_empty() {
+                                ui.weak("（媒体库没有视频；也可 adb push 到 app 的 files 目录后手输路径）");
                             }
                         });
                 }

@@ -36,6 +36,7 @@ rfd = "0.15"
 android_logger = "0.15"
 log = "0.4"
 winit = { version = "0.30", features = ["android-native-activity"] }
+jni = "0.21"
 
 [build-dependencies]
 winres = "0.1.12"

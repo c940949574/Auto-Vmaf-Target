@@ -30,6 +30,13 @@ pub fn android_main(app: AndroidApp) {
     );
     log::info!("AutoVmafTarget Android 启动");
 
+    // 桥接系统媒体库：把 JavaVM 交给 android_media，GUI 据此列出全部视频
+    let vm = unsafe { jni::JavaVM::from_raw(app.vm_as_ptr() as _) };
+    match vm {
+        Ok(vm) => autovmaftarget::android_media::init(vm),
+        Err(e) => log::error!("JavaVM 获取失败: {e}"),
+    }
+
     let options = eframe::NativeOptions {
         // eframe 0.31 在 Android 上必填，缺了会在 build event loop 时报错
         android_app: Some(app),
