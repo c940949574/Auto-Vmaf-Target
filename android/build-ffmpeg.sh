@@ -129,7 +129,7 @@ if ! ./configure \
   --extra-libs="-lm -lc++_shared" \
   --pkg-config="$(command -v pkg-config)" \
   --pkg-config-flags="--static" \
-  --enable-static --disable-shared \
+  --enable-static --disable-shared --disable-doc \
   --enable-gpl --enable-version3 \
   --enable-libvmaf --enable-libsvtav1 \
   --enable-filter=xpsnr --enable-filter=ssim \
