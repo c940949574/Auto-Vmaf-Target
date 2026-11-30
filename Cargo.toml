@@ -8,8 +8,10 @@ license = "MIT"
 [lib]
 name = "autovmaftarget"
 path = "src/lib.rs"
-# Android 版把整个应用编成 cdylib，由 NativeActivity 加载
-crate-type = ["rlib", "cdylib"]
+# Android 的 cdylib 由 android/Cargo.toml 单独产出；主 crate 只需 rlib。
+# 这里曾写成 ["rlib","cdylib"]，导致 winres 的图标资源被链进 cdylib，
+# Windows exe 从此没有图标（b8fb5f9 引入），CLI 也把 egui 一起链了进来。
+crate-type = ["rlib"]
 
 [[bin]]
 name = "AutoVmafTarget"
@@ -26,6 +28,9 @@ eframe = { version = "0.31", features = ["android-native-activity"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
+# 音频频谱分析（纯 Rust，用于按素材复杂度推荐 opus 码率）
+hound = "3"
+rustfft = "6"
 
 # rfd 在 Android 下没有可用 backend，会直接编译失败（E0277），必须平台隔离
 [target.'cfg(not(target_os = "android"))'.dependencies]
@@ -40,3 +45,10 @@ jni = "0.21"
 
 [build-dependencies]
 winres = "0.1.12"
+
+# LTO 把 GUI 代码从 CLI 里彻底消除（15.7MB → 2.3MB）。
+# 注意：winres 在本构建图里已无法把图标写进 exe，交付前用 rcedit 后处理注入。
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

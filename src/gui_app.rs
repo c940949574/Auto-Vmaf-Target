@@ -1,6 +1,6 @@
 use crate::{
     EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, TargetMetric,
-    default_full_output_in, default_preset, detect_encoders, detect_metrics, detect_models,
+    auto_cap_kbps, default_full_output_in, default_preset, detect_encoders, detect_metrics, detect_models,
     encode_full, full_measure_only, global_recommendation, has_libvmaf, preset_choices,
     probe_video, recommend_model, run_search, version_line,
 };
@@ -34,10 +34,19 @@ pub enum Ev {
     /// 整片测量完成
     FullMeasured(Box<FullReport>),
     FullErr(String),
+    /// 音频分析完成（推荐码率 + 特征摘要）
+    AudioAnalyzed {
+        rec: crate::audio::AudioRecommendation,
+        summary: String,
+    },
+    /// 音频压缩完成
+    AudioEncoded(PathBuf),
     Error(String),
 }
 
 pub struct App {
+    /// 顶部 logo 的原始 RGBA 纹理（直接由像素创建，不经过图片解码器）
+    logo: Option<egui::TextureHandle>,
     ffmpeg_path: PathBuf,
     ffprobe_path: PathBuf,
     ffmpeg_ver: String,
@@ -50,6 +59,8 @@ pub struct App {
     enc_idx: usize,
     model_idx: usize,
     threshold: f64,
+    /// SSIM 达标线，按 SSIM×100 计（默认 95 = 0.9500）
+    ssim_threshold: f64,
     /// 二分判定指标：VMAF / SSIM / 两者取低
     target: TargetMetric,
     /// 片段测量抽样：每 N 帧取 1 帧
@@ -99,6 +110,22 @@ pub struct App {
     video_path_input: String,
     /// Android: 是否显示可访问视频列表
     show_video_list: bool,
+    // ---- 音频压缩 ----
+    audio_input: Option<PathBuf>,
+    audio_seconds: f64,
+    audio_force_kbps: u32,
+    /// 勾选后跳过频谱测评，直接用默认 75k
+    skip_audio_eval: bool,
+    /// 勾选后使用手动码率
+    audio_manual: bool,
+    /// 输入是视频时，把压缩后的音轨封装回新视频（画面 stream copy）
+    audio_video_mux: bool,
+    /// 选了视频后的压缩目标
+    audio_target: crate::audio::AudioTarget,
+    /// 画面码率；0 = 自动取原片码率 75%
+    audio_video_kbps: u32,
+    audio_rec: Option<crate::audio::AudioRecommendation>,
+    audio_busy: bool,
 }
 
 #[cfg(target_os = "android")]
@@ -222,11 +249,37 @@ mod platform {
         Ok((ff, fp))
     }
 
+    /// 选择音频文件（PC；Android 复用视频路径输入框）
+    #[cfg(not(target_os = "android"))]
+    pub fn pick_audio_file() -> Option<PathBuf> {
+        rfd::FileDialog::new()
+            .add_filter(
+                "音频/视频",
+                &[
+                    "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus", "mp4", "mkv", "flv",
+                    "mov", "avi", "webm", "ts", "wmv",
+                ],
+            )
+            .pick_file()
+    }
+
+    /// Android 无文件对话框：音频路径由上层路径框提供
+    #[cfg(target_os = "android")]
+    pub fn pick_audio_file() -> Option<PathBuf> {
+        None
+    }
+
     /// 选择视频。Android 上由上层填好 `video_path_input`，这里读它。
     #[cfg(not(target_os = "android"))]
     pub fn pick_video_file() -> Option<PathBuf> {
         rfd::FileDialog::new()
-            .add_filter("视频", &["mp4", "mkv", "mov", "avi", "webm", "ts", "flv"])
+            .add_filter(
+                "视频 / 音频",
+                &[
+                    "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg",
+                    "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus",
+                ],
+            )
             .pick_file()
     }
 
@@ -286,6 +339,16 @@ mod platform {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         platform::setup_fonts(&cc.egui_ctx);
+        // 裸 RGBA 直接建纹理：Image::from_bytes 需要图片解码器，会弹 "No image loaders are installed"
+        let logo = egui::ColorImage::from_rgba_unmultiplied(
+            [128, 128],
+            include_bytes!("../assets/icon_128.rgba"),
+        );
+        let logo = Some(cc.egui_ctx.load_texture(
+            "app_logo",
+            logo,
+            egui::TextureOptions::LINEAR,
+        ));
         let (tx, rx) = channel();
         let tx2 = tx.clone();
         std::thread::spawn(move || match platform::ffmpeg_paths() {
@@ -311,6 +374,7 @@ impl App {
         });
 
         Self {
+            logo,
             ffmpeg_path: PathBuf::new(),
             ffprobe_path: PathBuf::new(),
             ffmpeg_ver: String::new(),
@@ -323,6 +387,7 @@ impl App {
             enc_idx: 0,
             model_idx: 0,
             threshold: 90.0,
+            ssim_threshold: 95.0,
             target: TargetMetric::Vmaf,
             clip_skip: 1,
             clip: 15.0,
@@ -360,6 +425,16 @@ impl App {
             show_docs: false,
             video_path_input: String::new(),
             show_video_list: cfg!(target_os = "android"),
+            audio_input: None,
+            audio_seconds: 30.0,
+            audio_force_kbps: 75,
+            skip_audio_eval: false,
+            audio_manual: false,
+            audio_video_mux: true,
+            audio_target: crate::audio::AudioTarget::Both,
+            audio_video_kbps: 0,
+            audio_rec: None,
+            audio_busy: false,
             tx,
         }
     }
@@ -409,7 +484,18 @@ impl App {
                 self.full_report = None;
                 self.full_out_dir = None;
             }
-            Err(e) => self.log.push(format!("读取视频失败: {e:#}")),
+            Err(_) => {
+                // 纯音频文件 probe 不到视频流：照样载入，交给音轨压缩流程
+                self.video = Some(p);
+                self.meta = None;
+                self.rows.clear();
+                self.full_out = None;
+                self.full_temp = None;
+                self.full_report = None;
+                self.full_out_dir = None;
+                self.log
+                    .push(format!("按音频载入：{}（无视频流，仅可压音轨）", self.video.as_ref().unwrap().display()));
+            }
         }
     }
 
@@ -440,6 +526,7 @@ impl App {
             center,
             clip: self.clip,
             threshold: self.threshold,
+            ssim_threshold: self.ssim_threshold,
             model: model.name,
             codec: enc.name,
             preset: self.preset.clone(),
@@ -653,6 +740,186 @@ impl App {
         }
     }
 
+    /// 音频：分析频谱特征并推荐码率（后台线程）
+    fn start_audio_analyze(&mut self) {
+        let Some(input) = self.video.clone().or_else(|| self.audio_input.clone()) else {
+            self.log.push("先选择音频文件".into());
+            return;
+        };
+        if !input.is_file() {
+            self.log.push(format!("音频文件不存在：{}", input.display()));
+            return;
+        }
+        if self.ffmpeg_path.as_os_str().is_empty() {
+            self.log.push("ffmpeg 仍在检测中".into());
+            return;
+        }
+        let ffmpeg = self.ffmpeg_path.clone();
+        let seconds = self.audio_seconds.max(1.0);
+        let tx = self.tx.clone();
+        self.audio_busy = true;
+        self.audio_rec = None;
+        self.log.push(format!("分析音频：{}（取前 {seconds:.0}s）", input.display()));
+        std::thread::spawn(move || {
+            match crate::audio::analyze_file(&ffmpeg, &input, seconds) {
+                Ok(rec) => {
+                    let summary = format!(
+                        "音频频谱：平坦度 {:.5} | 12k+ {:.4} | 过零率 {:.0}/s | 质心 {:.0}Hz → 推荐 {} kbps",
+                        rec.features.flatness,
+                        rec.features.hf12k,
+                        rec.features.zcr,
+                        rec.features.centroid,
+                        rec.kbps
+                    );
+                    let _ = tx.send(Ev::AudioAnalyzed { rec, summary });
+                }
+                Err(e) => {
+                    let _ = tx.send(Ev::Error(format!("音频分析失败：{e:#}")));
+                    let _ = tx.send(Ev::Log("音频分析结束".into()));
+                }
+            }
+        });
+    }
+
+    /// 音频：按推荐（或手动指定）码率压缩 opus（后台线程）
+    fn start_audio_encode(&mut self) {
+        if self.audio_busy {
+            return;
+        }
+        let Some(input) = self.video.clone().or_else(|| self.audio_input.clone()) else {
+            self.log.push("先选择音频文件".into());
+            return;
+        };
+        if self.ffmpeg_path.as_os_str().is_empty() {
+            self.log.push("ffmpeg 仍在检测中".into());
+            return;
+        }
+        use crate::audio::AudioTarget;
+        let target = self.audio_target;
+        let kbps = if target == AudioTarget::Video {
+            0 // 只压画面，音轨不处理
+        } else if self.audio_manual {
+            self.audio_force_kbps
+        } else if self.skip_audio_eval {
+            75 // 跳过测评：直接默认 75k
+        } else if let Some(rec) = &self.audio_rec {
+            rec.kbps
+        } else {
+            self.log.push("请先测评音频，或勾选「跳过测评」/「手动指定码率」".into());
+            return;
+        };
+        let ffmpeg = self.ffmpeg_path.clone();
+        let ffprobe = self.ffprobe_path.clone();
+        let is_video = !ffprobe.as_os_str().is_empty()
+            && crate::audio::has_video_stream(&ffprobe, &input);
+        if target != AudioTarget::Audio && !is_video {
+            self.log.push("「仅画面」/「画面+音轨」需要选择视频文件".into());
+            return;
+        }
+        let mux_back = is_video && self.audio_video_mux && target == AudioTarget::Audio;
+
+        // 压画面时构造搜索配置（复用主面板选中的编码器/preset）
+        let (v_kbps, cfg) = if target == AudioTarget::Audio {
+            (0u32, None)
+        } else {
+            let v = if self.audio_video_kbps > 0 {
+                self.audio_video_kbps
+            } else {
+                probe_video(&ffprobe, &input)
+                    .map(|m| auto_cap_kbps(&m))
+                    .unwrap_or(3000)
+            };
+            let codec = self
+                .encoders
+                .get(self.enc_idx)
+                .map(|e| e.name.clone())
+                .unwrap_or_else(|| "libx264".into());
+            let c = SearchConfig {
+                input: input.clone(),
+                ffmpeg: ffmpeg.clone(),
+                ffprobe: ffprobe.clone(),
+                at: Vec::new(),
+                center: false,
+                clip: self.clip,
+                threshold: self.threshold,
+                ssim_threshold: self.ssim_threshold,
+                model: self
+                    .models
+                    .get(self.model_idx)
+                    .map(|m| m.name.clone())
+                    .unwrap_or_default(),
+                codec,
+                preset: self.preset.clone(),
+                tune: self.tune.clone(),
+                bitrate_min: (self.bitrate_min > 0).then_some(self.bitrate_min),
+                bitrate_max: Some(v),
+                max_iter: self.max_iter,
+                parallel: self.parallel,
+                metrics: MetricSet {
+                    xpsnr: false,
+                    psnr: false,
+                    ssim: false,
+                },
+                target: TargetMetric::Vmaf,
+                clip_skip: self.clip_skip.max(1),
+                random: None,
+                cancel: Some(self.cancel.clone()),
+            };
+            (v, Some(c))
+        };
+        let out = if let Some(c) = &cfg {
+            crate::audio::default_target_output(&input, target, &c.codec, v_kbps, kbps)
+        } else if mux_back {
+            crate::audio::default_video_output(&input, kbps)
+        } else {
+            crate::audio::default_output(&input, kbps)
+        };
+        let tx = self.tx.clone();
+        self.audio_busy = true;
+        self.log.push(format!(
+            "压缩（{}）：{} -> {}{}",
+            target.label(),
+            if target == AudioTarget::Audio {
+                format!("音轨 {kbps} kbps")
+            } else {
+                format!("画面 {v_kbps} kbps / 音轨 {}", if kbps > 0 { format!("{kbps} kbps") } else { "原样" .into() })
+            },
+            out.display(),
+            if mux_back {
+                "（画面不重编码）"
+            } else {
+                ""
+            }
+        ));
+        std::thread::spawn(move || {
+            let result = if let Some(c) = cfg {
+                let tx_log = tx.clone();
+                let logger = move |s: &str| {
+                    let _ = tx_log.send(Ev::Log(s.to_string()));
+                };
+                crate::audio::process_video(&ffmpeg, &c, v_kbps, kbps, target, &out, &logger)
+            } else if mux_back {
+                crate::audio::encode_video_audio(&ffmpeg, &input, kbps, &out)
+            } else {
+                crate::audio::encode_opus(&ffmpeg, &input, kbps, &out)
+            };
+            match result {
+                Ok(()) => {
+                    let _ = tx.send(Ev::Log(format!(
+                        "完成：{}（{:.1} KB）",
+                        out.display(),
+                        std::fs::metadata(&out).map(|m| m.len()).unwrap_or(0) as f64 / 1024.0
+                    )));
+                    let _ = tx.send(Ev::AudioEncoded(out));
+                }
+                Err(e) => {
+                    let _ = tx.send(Ev::Error(format!("音频压缩失败：{e:#}")));
+                    let _ = tx.send(Ev::Log("音频压缩结束".into()));
+                }
+            }
+        });
+    }
+
     fn drain_events(&mut self) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
@@ -711,6 +978,15 @@ impl App {
                         self.models.len(),
                         usable_model
                     ));
+                }
+                Ev::AudioAnalyzed { rec, summary } => {
+                    self.audio_busy = false;
+                    self.audio_rec = Some(rec);
+                    self.log.push(summary);
+                }
+                Ev::AudioEncoded(out) => {
+                    self.audio_busy = false;
+                    self.log.push(format!("音频压缩完成 -> {}", out.display()));
                 }
                 Ev::Log(s) => self.log.push(s),
                 Ev::Progress(p) => self.progress = p,
@@ -778,18 +1054,12 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                // 应用 logo：与 PC 版同源
+                // 应用 logo：原始 RGBA 纹理，走 GPU 直传，不依赖图片解码器
                 #[cfg(not(target_os = "android"))]
-                {
-                    let logo = egui::Image::from_bytes(
-                        "bytes://logo",
-                        include_bytes!("../assets/icon_128.rgba").to_vec(),
-                    )
-                    .fit_to_exact_size(egui::vec2(22.0, 22.0));
-                    ui.add(logo);
+                if let Some(logo) = &self.logo {
+                    ui.image((logo.id(), egui::vec2(22.0, 22.0)));
                 }
-                ui.heading("AutoVmafTarget");
-                ui.separator();
+                // 窗口标题栏已有应用名，这里不再重复标题，只放 ffmpeg 信息
                 if self.detecting {
                     ui.spinner();
                     ui.label("正在检测本机硬件编码器与 VMAF 模型…");
@@ -810,7 +1080,7 @@ impl eframe::App for App {
 
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(!self.detecting, egui::Button::new("选择视频…"))
+                    .add_enabled(!self.detecting, egui::Button::new("选择视频 / 音频…"))
                     .clicked()
                 {
                     self.pick_video();
@@ -900,6 +1170,42 @@ impl eframe::App for App {
 
             ui.separator();
 
+            // 处理目标：视频工作流的总开关，放在编码器旁边
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("处理目标");
+                egui::ComboBox::from_id_salt("audio_target_combo")
+                    .selected_text(self.audio_target.label())
+                    .show_ui(ui, |ui| {
+                        for t in crate::audio::AudioTarget::ALL {
+                            ui.selectable_value(&mut self.audio_target, t, t.label());
+                        }
+                    });
+                if self.audio_target != crate::audio::AudioTarget::Audio {
+                    ui.label("画面码率");
+                    ui.add(
+                        egui::DragValue::new(&mut self.audio_video_kbps)
+                            .range(0..=200000)
+                            .suffix(" kbps"),
+                    );
+                    ui.label(egui::RichText::new("0 = 原片 75%").small().weak());
+                }
+                ui.label(
+                    egui::RichText::new(match self.audio_target {
+                        crate::audio::AudioTarget::Audio => {
+                            "只换音轨，画面零损失 → 用下方「压缩并输出」"
+                        }
+                        crate::audio::AudioTarget::Video => {
+                            "画面重编、音轨原样 copy → 用「全片处理 → 全片压缩」"
+                        }
+                        crate::audio::AudioTarget::Both => {
+                            "画面重编 + 音轨换 opus → 用下方「压缩并输出」"
+                        }
+                    })
+                    .small()
+                    .weak(),
+                );
+            });
+
             ui.horizontal(|ui| {
                 ui.label("编码器");
                 let current = self
@@ -979,14 +1285,14 @@ impl eframe::App for App {
                 ui.label("判定指标");
                 let ssim_ok = self.metrics_avail.ssim;
                 ui.selectable_value(&mut self.target, TargetMetric::Vmaf, "VMAF")
-                    .on_hover_text("按 VMAF 达标线二分");
+                    .on_hover_text("只看 VMAF 达标线");
                 if ui
                     .add_enabled(
                         ssim_ok,
                         egui::SelectableLabel::new(self.target == TargetMetric::Ssim, "SSIM"),
                     )
                     .on_disabled_hover_text("该 ffmpeg 不带 ssim 滤镜，只能用 VMAF 判定")
-                    .on_hover_text("按 SSIM×100 达标线二分（0.9600 记作 96）")
+                    .on_hover_text("只看 SSIM×100 达标线（0.9500 记作 95）")
                     .clicked()
                 {
                     self.target = TargetMetric::Ssim;
@@ -994,22 +1300,32 @@ impl eframe::App for App {
                 if ui
                     .add_enabled(
                         ssim_ok,
-                        egui::SelectableLabel::new(self.target == TargetMetric::Both, "两者取低"),
+                        egui::SelectableLabel::new(self.target == TargetMetric::Both, "两者同时"),
                     )
                     .on_disabled_hover_text("该 ffmpeg 不带 ssim 滤镜，只能用 VMAF 判定")
-                    .on_hover_text("VMAF 与 SSIM×100 都算，取较低者与阈值比（两个都要达标）")
+                    .on_hover_text("VMAF 与 SSIM×100 各有独立阈值，两个都要达标")
                     .clicked()
                 {
                     self.target = TargetMetric::Both;
                 }
                 ui.separator();
-                ui.label("目标阈值");
-                ui.add(
-                    egui::DragValue::new(&mut self.threshold)
-                        .range(50.0..=100.0)
-                        .speed(0.1),
-                )
-                .on_hover_text(self.target.threshold_hint());
+                if self.target.needs_vmaf() {
+                    ui.label("VMAF ≥");
+                    ui.add(
+                        egui::DragValue::new(&mut self.threshold)
+                            .range(50.0..=100.0)
+                            .speed(0.1),
+                    );
+                }
+                if self.target.needs_ssim() {
+                    ui.label("SSIM ≥");
+                    ui.add(
+                        egui::DragValue::new(&mut self.ssim_threshold)
+                            .range(50.0..=100.0)
+                            .speed(0.1),
+                    )
+                    .on_hover_text("0.9500 记作 95；默认 95");
+                }
                 ui.label(
                     egui::RichText::new(self.target.threshold_hint())
                         .small()
@@ -1363,42 +1679,72 @@ impl eframe::App for App {
                 .small()
                 .weak(),
             );
-            let idle =
-                !self.detecting && !self.running && !self.full_encoding && !self.full_measuring;
+            let idle = !self.detecting
+                && !self.running
+                && !self.full_encoding
+                && !self.full_measuring
+                && !self.audio_busy;
             let mut do_enc = false;
             let mut do_meas = false;
+            let mut do_audio_enc = false;
+            let has_input = self.video.is_some() || self.audio_input.is_some();
             ui.horizontal(|ui| {
-                ui.label("码率");
-                ui.add(
-                    egui::DragValue::new(&mut self.full_kbps)
-                        .range(0..=200000)
-                        .suffix(" kbps"),
-                );
+                if self.audio_target == crate::audio::AudioTarget::Video {
+                    ui.label("码率");
+                    ui.add(
+                        egui::DragValue::new(&mut self.full_kbps)
+                            .range(0..=200000)
+                            .suffix(" kbps"),
+                    );
+                }
                 ui.label("抽样");
                 ui.add(
                     egui::DragValue::new(&mut self.full_skip)
                         .range(1..=60)
                         .suffix(" 帧取 1"),
                 );
-                let can_enc = idle && self.video.is_some() && self.full_kbps > 0;
-                if ui
-                    .add_enabled(can_enc, egui::Button::new("全片压缩"))
-                    .on_disabled_hover_text(
-                        "需要先选视频、跑一次搜索得到建议码率（或手填码率），且当前没有任务在跑",
-                    )
-                    .clicked()
-                {
-                    do_enc = true;
+                // 压缩按钮固定在「全片处理」区，文案随处理目标变化
+                match self.audio_target {
+                    crate::audio::AudioTarget::Audio => {
+                        if ui
+                            .add_enabled(
+                                idle && has_input,
+                                egui::Button::new("压缩音轨并输出"),
+                            )
+                            .on_disabled_hover_text("先用顶部按钮选一个视频或音频文件")
+                            .clicked()
+                        {
+                            do_audio_enc = true;
+                        }
+                    }
+                    crate::audio::AudioTarget::Video => {
+                        if ui
+                            .add_enabled(idle && has_input && self.full_kbps > 0, egui::Button::new("全片压缩"))
+                            .on_disabled_hover_text("先选视频、跑一次搜索得到建议码率（或手填码率）")
+                            .clicked()
+                        {
+                            do_enc = true;
+                        }
+                    }
+                    crate::audio::AudioTarget::Both => {
+                        if ui
+                            .add_enabled(idle && has_input, egui::Button::new("压缩画面 + 音轨"))
+                            .on_disabled_hover_text("先用顶部按钮选一个视频文件")
+                            .clicked()
+                        {
+                            do_audio_enc = true;
+                        }
+                    }
                 }
                 let has_out = self.full_out.as_ref().map(|p| p.is_file()).unwrap_or(false);
                 if ui
                     .add_enabled(idle && has_out, egui::Button::new("全片测量"))
-                    .on_disabled_hover_text("先点「全片压缩」得到成品；成品被删掉后也要重压")
+                    .on_disabled_hover_text("先压出成品；成品被删掉后也要重压")
                     .clicked()
                 {
                     do_meas = true;
                 }
-                if self.full_encoding {
+                if self.full_encoding || self.audio_busy {
                     ui.spinner();
                     ui.label("压缩中…");
                 } else if self.full_measuring {
@@ -1460,8 +1806,78 @@ impl eframe::App for App {
             if do_enc {
                 self.start_full_encode();
             }
+            if do_audio_enc {
+                self.start_audio_encode();
+            }
             if do_meas {
                 self.start_full_measure();
+            }
+
+            ui.separator();
+            // ---- 音轨设置：文件与处理目标都在上方，这里只放音轨参数 ----
+            if self.audio_target != crate::audio::AudioTarget::Video {
+                let input = self.video.clone().or_else(|| self.audio_input.clone());
+                egui::CollapsingHeader::new(format!(
+                    "音轨设置 · Opus（默认 75k） — 当前目标：{}",
+                    self.audio_target.label()
+                ))
+                .id_salt("audio_section")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label("分析时长");
+                        ui.add(egui::DragValue::new(&mut self.audio_seconds).range(5.0..=120.0));
+                        ui.label("秒");
+                        ui.checkbox(&mut self.skip_audio_eval, "跳过测评（直接默认 75k）")
+                            .on_hover_text("勾选后不跑频谱分析，直接用 75k 压缩；省几秒");
+                        ui.checkbox(&mut self.audio_manual, "手动指定码率");
+                        if self.audio_manual {
+                            ui.add(egui::DragValue::new(&mut self.audio_force_kbps).range(32..=512));
+                            ui.label("kbps");
+                        }
+                    });
+                    if self.audio_target == crate::audio::AudioTarget::Audio {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(
+                                &mut self.audio_video_mux,
+                                "视频输入：音轨替换后封装回新视频",
+                            )
+                            .on_hover_text(
+                                "勾上时选视频会抽取音轨压缩，画面 stream copy 不重编码，输出 .mkv；取消则只输出 .opus 音轨",
+                            );
+                            ui.label(egui::RichText::new("画面零损失").small().weak());
+                        });
+                    }
+                    if let Some(rec) = &self.audio_rec {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.strong(format!("推荐 {} kbps", rec.kbps));
+                            ui.label(egui::RichText::new(&rec.reason).small().weak());
+                        });
+                        if let Some(w) = &rec.warning {
+                            ui.colored_label(egui::Color32::YELLOW, w);
+                        }
+                    }
+                    ui.horizontal_wrapped(|ui| {
+                        let analyze = ui.add_enabled(
+                            !self.audio_busy && !self.skip_audio_eval && input.is_some(),
+                            egui::Button::new("测评并推荐"),
+                        );
+                        if analyze.clicked() {
+                            self.start_audio_analyze();
+                        }
+                        if self.audio_busy {
+                            ui.spinner();
+                            ui.label("处理中…");
+                        }
+                    });
+                    ui.label(
+                        egui::RichText::new(
+                            "压缩按钮在上方「全片处理」区。音轨规则：默认 75k；谱平坦度 ≥0.003 升 96k，≥0.008 升 120k。输出同目录，绝不覆盖。",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
             }
 
             ui.separator();

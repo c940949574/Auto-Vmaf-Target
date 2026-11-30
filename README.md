@@ -165,23 +165,25 @@ clip,label,start_sec,end_sec,bitrate_kbps,actual_kbps,model,vmaf,xpsnr,psnr,ssim
 
 CSV 字段按标准规则转义：含逗号、引号或换行的值（例如 `--at` 里写了逗号）会整体加引号，不会破坏列结构。
 
-## 判定指标：VMAF / SSIM / 两者取低
+## 判定指标：VMAF / SSIM / 两者同时
 
-二分拿哪个数跟阈值比，由 `--metric`（GUI 里是「判定指标」三个选项）决定：
+二分拿哪几个数跟阈值比，由 `--metric`（GUI 里是「判定指标」三个选项）决定。VMAF 和 SSIM 各有**独立阈值**，互不共用：
 
-| 选项 | 判定分 | 说明 |
+| 选项 | 判定条件 | 阈值参数 |
 |---|---|---|
-| `vmaf`（默认） | VMAF | 经典用法 |
-| `ssim` | SSIM × 100 | 0.9600 记作 96，和 VMAF 共用同一个 0–100 阈值框 |
-| `both` | min(VMAF, SSIM×100) | 两个都要达标，谁低谁说了算 |
+| `vmaf`（默认） | VMAF ≥ VMAF 阈值 | `--threshold`（默认 90） |
+| `ssim` | SSIM×100 ≥ SSIM 阈值 | `--ssim-threshold`（默认 **95**，即 0.9500） |
+| `both` | **两个条件同时成立** | 两个阈值都参与 |
 
-选 `ssim` / `both` 时 SSIM 会被强制打开（即使附加指标里没勾）；构建不带 `ssim` 滤镜时 CLI 直接报错、GUI 把这两项置灰。SSIM 与 VMAF 不是等价标尺（同一素材通常 SSIM 分数更高），要卡同一档质量，`ssim` 模式的阈值一般要比 VMAF 模式高几个点。
+SSIM 按 ×100 计：0.9500 写作 95。GUI 里在「判定指标」右侧按所选模式显示一个或两个阈值框；选「两者同时」时两个框都出现，必须都达标才收敛。
+
+选 `ssim` / `both` 时 SSIM 会被强制打开（即使附加指标里没勾）；构建不带 `ssim` 滤镜时 CLI 直接报错、GUI 把这两项置灰。SSIM 与 VMAF 不是等价标尺（同一素材通常 SSIM 更高），所以给了独立默认值 95，不必手动换算。
 
 **片段抽样**：`--clip-skip N`（GUI「片段抽样」）默认 1（逐帧）。调大后每 N 帧只比 1 帧，快 N 倍；代价是 VMAF 的 `motion` 特征看到的是跳帧后的相邻帧，分数偏高，和逐帧结果不能直接互比。判定和显示用的是同一个抽样结果，不会出现「判定用抽样、展示用逐帧」的错位。
 
 ## 附加指标（与判定指标相互独立）
 
-判定线默认看 VMAF；下面三个指标默认只记录，开着 `--metric ssim|both` 时 SSIM 兼作判定依据。
+判定线默认只看 VMAF；下面三个指标默认只记录，开着 `--metric ssim|both` 时 SSIM 兼作判定依据（有自己独立的阈值）。
 
 | 指标 | 实现 | 默认 | 附加耗时（1080p60 900 帧） |
 |---|---|---|---|
@@ -243,6 +245,45 @@ GUI 里是结果表下方的「全片处理」区，两个按钮分开点：
 
 默认 `<源文件名>_<编码器>_<码率>k.mkv`，是**可以直接用的成品**（音频原样复制，不重编）。CLI 放在源文件同目录（`--full-out` 可改），GUI 按上面选的目录走。重名自动加 `-2`、`-3`，**不会覆盖任何已有文件**。成品路径旁点「打开所在文件夹」可直接定位。
 
+## 音频压缩（Opus，默认 75k）
+
+独立模式，与视频搜索互斥。默认 **75 kbps**；先分析前 30 秒的频谱特征，难压素材自动升档：
+
+- 谱平坦度 `<0.003` → 75k
+- `0.003–0.008` → 96k
+- `≥0.008` → 120k
+- 辅助：12k+ 能量占比 >0.002 或过零率 >1050/s 时至少 96k
+
+阈值来自 6 首陈奕迅 + 语音 + 交响的 ViSQOL fullband 实测（flatness 与 MOS 相关 r≈−0.8），按此规则推荐后所有样本实测 MOS ≥4.60。
+
+**视频一体化**：输入视频后可选压缩目标（CLI `--audio-target`，GUI 下拉框）：
+
+| 目标 | 画面 | 音轨 | 输出 |
+|---|---|---|---|
+| `both`（默认） | 重编 | 换成 opus | `<原名>_<编码器><码率>k_opus<码率>k.mkv` |
+| `audio` | stream copy，零损失 | 测评/默认 75k → opus | `<原名>_opus<码率>k.mkv` |
+| `video` | 按 `--video-kbps` 用当前编码器重编 | 原样 copy | `<原名>_<编码器><码率>k.mkv` |
+
+画面码率不给时取原片码率的 75%；GUI 里填 0 同义。只压音轨时 `--audio-no-mux` 或把 `--audio-out` 指定为 `.opus` 可只输出独立音轨。多余字幕/附件不保留，输出同目录、绝不覆盖。
+
+**CLI**
+
+```bash
+AutoVmafTarget --audio -i input.flac                    # 测评并推荐，再压缩
+AutoVmafTarget --audio -i input.flac --audio-analyze-only  # 只看推荐不压缩
+AutoVmafTarget --audio -i input.flac --audio-kbps 75     # 跳过测评，直接 75k
+AutoVmafTarget --audio -i input.flac --audio-out out.opus
+
+AutoVmafTarget --audio -i video.mp4                     # 默认画面+音轨：重编画面→75k opus→封装成 mkv
+AutoVmafTarget --audio -i video.mp4 --audio-target video --video-kbps 1500 --codec libx264
+AutoVmafTarget --audio -i video.mp4 --audio-target both --video-kbps 1500 --audio-kbps 75
+AutoVmafTarget --audio -i video.mp4 --audio-no-mux       # 只输出独立 .opus
+```
+
+**GUI**：顶部选「视频 / 音频」文件，编码器上方的「处理目标」下拉选仅音轨 / 仅画面 / **画面+音轨（默认）**；画面码率填 0 = 原片 75%。**压缩按钮固定在「全片处理」区**，文案随目标变（压缩音轨并输出 / 全片压缩 / 压缩画面 + 音轨）。底部「音轨设置」只放参数：分析时长、跳过测评（直接默认 75k）、手动指定码率、测评并推荐。仅音轨时可勾「视频输入：音轨替换后封装回新视频」（默认勾）。输出同目录，重名加 `-2`，**绝不覆盖**。
+
+只支持 ffmpeg 能解码的输入（flac/wav/mp3/ogg/m4a/视频均可）；QQ 音乐的 `.mflac`/`.mgg` 是加密容器，需先转成标准格式。
+
 ## CI
 
 GitHub Actions `windows-latest`：push/PR 跑 `cargo build --release` + `cargo test --release` 并上传两个 exe；推送 `v*` tag 自动建 Release。托管 runner 无 GPU，不跑真实编码基准。
@@ -252,7 +293,7 @@ GitHub Actions `windows-latest`：push/PR 跑 `cargo build --release` + `cargo t
 - VMAF 对码率不严格单调，复验降低误判但不保证数学最优
 - FFV1 中间片段占临时空间（1080p60、15s 约数百 MB），结束自动清理
 - 软件编码器多线程本身有非确定性，同码率重复测可差 ±0.1 分
-- PSNR / SSIM / XPSNR 只做记录，不参与搜索判定；它们和 VMAF 的刻度不同，不能直接互换阈值
+- PSNR / XPSNR 只做记录，不参与搜索判定；SSIM 在 `--metric ssim|both` 时兼作判定，且有独立阈值（默认 95），不与 VMAF 阈值混用
 
 ## License
 

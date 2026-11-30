@@ -52,11 +52,15 @@ struct Args {
     #[arg(long, default_value_t = 15.0)]
     clip: f64,
 
-    /// 目标质量阈值（判定指标为 VMAF 时是 VMAF 分；SSIM 时按 SSIM×100 计）
+    /// VMAF 目标阈值（0–100）
     #[arg(long, default_value_t = 90.0)]
     threshold: f64,
 
-    /// 二分判定指标：vmaf / ssim / both（both = 两个都达标，按较低者比）
+    /// SSIM 目标阈值，按 SSIM×100 计（默认 95 = 0.9500）
+    #[arg(long, default_value_t = 95.0)]
+    ssim_threshold: f64,
+
+    /// 二分判定指标：vmaf / ssim / both（both = 两个阈值都达标）
     #[arg(long, default_value = "vmaf", value_parser = ["vmaf", "ssim", "both"])]
     metric: String,
 
@@ -131,6 +135,38 @@ struct Args {
     /// 只打印采样计划，不执行
     #[arg(long)]
     dry_run: bool,
+
+    /// 音频模式：按频谱特征推荐 opus 码率并压缩（输入可传任意音频/视频）
+    #[arg(long)]
+    audio: bool,
+
+    /// 音频分析时长（秒）
+    #[arg(long, default_value_t = 30.0)]
+    audio_seconds: f64,
+
+    /// 强制指定 opus 码率（跳过频谱分析与推荐）
+    #[arg(long)]
+    audio_kbps: Option<u32>,
+
+    /// 音频输出路径（默认同目录，自动避免覆盖）
+    #[arg(long)]
+    audio_out: Option<PathBuf>,
+
+    /// 只分析并推荐码率，不实际压缩
+    #[arg(long)]
+    audio_analyze_only: bool,
+
+    /// 输入是视频时只输出 opus 音轨，不封装回视频（默认会自动封装）
+    #[arg(long)]
+    audio_no_mux: bool,
+
+    /// 压缩目标：audio=仅音轨（默认）/ video=仅画面 / both=两者
+    #[arg(long, default_value = "audio")]
+    audio_target: String,
+
+    /// 画面码率 kbps（video/both 用；不给则取原片码率的 75%）
+    #[arg(long)]
+    video_kbps: Option<u32>,
 }
 
 fn stamp() -> u64 {
@@ -205,6 +241,156 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if args.audio {
+        let input = match &args.input {
+            Some(p) => p.clone(),
+            None => bail!("音频模式需要 -i/--input 指定音频文件"),
+        };
+        if !input.is_file() {
+            bail!("输入文件不存在: {}", input.display());
+        }
+        let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
+        println!("FFmpeg : {}", version_line(&ffmpeg));
+        println!("输入   : {}", input.display());
+        let is_video = autovmaftarget::audio::has_video_stream(&ffprobe, &input);
+        let target = autovmaftarget::audio::AudioTarget::parse(&args.audio_target)
+            .ok_or_else(|| anyhow!("未知压缩目标 {}，可选 audio / video / both", args.audio_target))?;
+        if target != autovmaftarget::audio::AudioTarget::Audio && !is_video {
+            bail!("--audio-target {} 需要视频输入", target.as_str());
+        }
+        // 指定 .opus/.ogg 输出路径 = 只要音轨，与压画面冲突
+        let audio_only_ext = args
+            .audio_out
+            .as_ref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "opus" | "ogg" | "oga"))
+            .unwrap_or(false);
+        if args.audio_no_mux && target != autovmaftarget::audio::AudioTarget::Audio {
+            bail!("--audio-no-mux 与 --audio-target {} 冲突", target.as_str());
+        }
+        if audio_only_ext && target != autovmaftarget::audio::AudioTarget::Audio {
+            bail!("输出为 .opus 时不能压画面，请去掉 --audio-target 或改输出扩展名");
+        }
+        println!("目标   : {}", target.label());
+        if is_video {
+            println!("检测到视频：{}", match target {
+                autovmaftarget::audio::AudioTarget::Audio => "画面 stream copy，只换音轨",
+                autovmaftarget::audio::AudioTarget::Video => "画面按码率重编，音轨原样 copy",
+                autovmaftarget::audio::AudioTarget::Both => "画面重编 + 音轨换成 opus",
+            });
+        }
+
+        let need_audio = target != autovmaftarget::audio::AudioTarget::Video;
+        let rec = if need_audio {
+            match args.audio_kbps {
+                Some(k) => autovmaftarget::audio::AudioRecommendation {
+                    kbps: k,
+                    features: autovmaftarget::audio::AudioFeatures::default(),
+                    reason: "手动指定码率，跳过频谱分析".into(),
+                    warning: None,
+                },
+                None => {
+                    let r = autovmaftarget::audio::analyze_file(&ffmpeg, &input, args.audio_seconds)?;
+                    println!(
+                        "频谱   : 平坦度 {:.5} | 12k+ {:.4} | 8k+ {:.4} | 过零率 {:.0}/s | 质心 {:.0}Hz",
+                        r.features.flatness, r.features.hf12k, r.features.hf8k, r.features.zcr, r.features.centroid
+                    );
+                    println!("推荐   : {} kbps（依据：{}）", r.kbps, r.reason);
+                    if let Some(w) = &r.warning {
+                        println!("注意   : {w}");
+                    }
+                    r
+                }
+            }
+        } else {
+            autovmaftarget::audio::AudioRecommendation {
+                kbps: 0,
+                features: autovmaftarget::audio::AudioFeatures::default(),
+                reason: "仅压画面，音轨不处理".into(),
+                warning: None,
+            }
+        };
+        if args.audio_analyze_only {
+            if need_audio {
+                println!("\n--audio-analyze-only：只分析，未压缩。");
+            } else {
+                println!("\n--audio-analyze-only：仅画面目标不测评音频，未压缩。");
+            }
+            return Ok(());
+        }
+
+        // 纯音频输出（非视频输入 / --audio-no-mux / 指定了 .opus 路径）
+        let audio_only = !is_video || args.audio_no_mux || audio_only_ext;
+        if audio_only {
+            let out = args
+                .audio_out
+                .clone()
+                .unwrap_or_else(|| autovmaftarget::audio::default_output(&input, rec.kbps));
+            println!("\n===== Opus 压缩（{} kbps，只输出音轨）=====", rec.kbps);
+            autovmaftarget::audio::encode_opus(&ffmpeg, &input, rec.kbps, &out)?;
+            return Ok(());
+        }
+
+        let v_kbps = match args.video_kbps {
+            Some(k) => k,
+            None => {
+                let meta = autovmaftarget::probe_video(&ffprobe, &input)?;
+                autovmaftarget::auto_cap_kbps(&meta)
+            }
+        };
+        println!(
+            "\n===== 压缩（目标 {}{}）=====",
+            target.label(),
+            if target == autovmaftarget::audio::AudioTarget::Audio {
+                format!("，音轨 {} kbps", rec.kbps)
+            } else {
+                format!(
+                    "，画面 {} kbps，音轨 {}",
+                    v_kbps,
+                    if rec.kbps > 0 {
+                        format!("{} kbps", rec.kbps)
+                    } else {
+                        "原样".into()
+                    }
+                )
+            }
+        );
+        let cfg = SearchConfig {
+            input: input.clone(),
+            ffmpeg: ffmpeg.clone(),
+            ffprobe: ffprobe.clone(),
+            at: Vec::new(),
+            center: false,
+            clip: args.clip,
+            threshold: args.threshold,
+            ssim_threshold: args.ssim_threshold,
+            model: args.model.clone(),
+            codec: args.codec.clone(),
+            preset: args.preset.clone(),
+            tune: args.tune.clone(),
+            bitrate_min: args.bitrate_min,
+            bitrate_max: Some(v_kbps),
+            max_iter: args.max_iter,
+            parallel: args.parallel,
+            metrics: autovmaftarget::MetricSet {
+                xpsnr: false,
+                psnr: false,
+                ssim: false,
+            },
+            target: autovmaftarget::TargetMetric::Vmaf,
+            clip_skip: args.clip_skip,
+            random: None,
+            cancel: None,
+        };
+        let out = args.audio_out.clone().unwrap_or_else(|| {
+            autovmaftarget::audio::default_target_output(&input, target, &cfg.codec, v_kbps, rec.kbps)
+        });
+        let logger = |s: &str| println!("  {s}");
+        autovmaftarget::audio::process_video(&ffmpeg, &cfg, v_kbps, rec.kbps, target, &out, &logger)?;
+        return Ok(());
+    }
+
     let input = match &args.input {
         Some(p) => p.clone(),
         None => bail!("需要 -i/--input 指定视频；只想看编码器说明可用 --doc"),
@@ -238,7 +424,7 @@ fn main() -> Result<()> {
         println!("注意   : 该 ffmpeg 不带 xpsnr 滤镜，XPSNR 已跳过");
     }
     println!(
-        "编码器 : {} | preset {} | 模型 {} | 判定 {} ≥ {}（片段每 {} 帧取 1） | {}",
+        "编码器 : {} | preset {} | 模型 {} | 判定 {}（VMAF ≥ {} / SSIM ≥ {}，片段每 {} 帧取 1） | {}",
         args.codec,
         if args.preset.trim().is_empty() {
             format!("{}（默认）", default_preset(&args.codec))
@@ -248,6 +434,7 @@ fn main() -> Result<()> {
         args.model,
         target.label(),
         args.threshold,
+        args.ssim_threshold,
         args.clip_skip,
         metrics.describe()
     );
@@ -260,6 +447,7 @@ fn main() -> Result<()> {
         center: !args.no_center,
         clip: args.clip,
         threshold: args.threshold,
+        ssim_threshold: args.ssim_threshold,
         model: args.model.clone(),
         codec: args.codec.clone(),
         preset: args.preset.clone(),
@@ -340,11 +528,12 @@ fn main() -> Result<()> {
                 .join(" → ")
         );
         println!(
-            "上限 {} / 下限 {} kbps | 判定 {} ≥ {}（片段每 {} 帧取 1） | 模型 {}",
+            "上限 {} / 下限 {} kbps | 判定 {}（VMAF ≥ {} / SSIM ≥ {}，片段每 {} 帧取 1） | 模型 {}",
             rates.cap,
             rates.floor,
             cfg.target.label(),
             cfg.threshold,
+            cfg.ssim_threshold,
             cfg.clip_skip,
             cfg.model
         );

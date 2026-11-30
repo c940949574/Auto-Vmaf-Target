@@ -17,6 +17,29 @@ jobs:
         run: cargo build --release
       - name: Test
         run: cargo test --release
+      # winres 在当前构建图里不会把 .ico 写进 exe（详见 build.rs 注释），
+      # 交付前用 rcedit 显式注入；下载失败只警告，不阻塞构建。
+      - name: Inject exe icon
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $rcedit = "$env:RUNNER_TEMP\rcedit-x64.exe"
+          try {
+            Invoke-WebRequest -Uri 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile $rcedit -TimeoutSec 60
+            $ico = (Resolve-Path 'assets/AutoVmafTarget.ico').Path
+            foreach ($name in @('AutoVmafTarget', 'AutoVmafTargetGui')) {
+              $exe = (Resolve-Path "target/release/$name.exe").Path
+              & $rcedit $exe --set-icon $ico `
+                --set-version-string ProductName AutoVmafTarget `
+                --set-version-string FileDescription 'AutoVmafTarget - find lowest bitrate for a target VMAF' `
+                --set-version-string OriginalFilename "$name.exe" `
+                --set-version-string LegalCopyright MIT `
+                --set-file-version 0.1.0.0 --set-product-version 0.1.0.0
+              if ($LASTEXITCODE -ne 0) { Write-Warning "rcedit failed for $name.exe" }
+            }
+          } catch {
+            Write-Warning "icon injection skipped: $_"
+          }
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:

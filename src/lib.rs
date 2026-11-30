@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
 pub mod android_media;
+pub mod audio;
 pub mod docs;
 pub mod gui_app;
 pub use docs::{DOC_NAMES, EncoderDoc, encoder_doc};
@@ -86,7 +87,7 @@ impl TargetMetric {
         match self {
             Self::Vmaf => "VMAF",
             Self::Ssim => "SSIM×100",
-            Self::Both => "VMAF/SSIM 取低",
+            Self::Both => "VMAF+SSIM 同时",
         }
     }
 
@@ -104,6 +105,11 @@ impl TargetMetric {
         !matches!(self, Self::Vmaf)
     }
 
+    /// 该目标是否用到 VMAF 阈值
+    pub fn needs_vmaf(self) -> bool {
+        !matches!(self, Self::Ssim)
+    }
+
     /// 参与判定的分数（0–100）。SSIM 缺失时返回 None。
     pub fn score(self, s: &Score) -> Option<f64> {
         match self {
@@ -113,16 +119,31 @@ impl TargetMetric {
         }
     }
 
+    /// 单阈值判定（兼容旧调用：两个指标共用同一个阈值）
     pub fn passes(self, s: &Score, threshold: f64) -> bool {
-        self.score(s).is_some_and(|v| v >= threshold)
+        self.passes_with(s, threshold, threshold)
+    }
+
+    /// 双阈值判定：VMAF 与 SSIM×100 各有自己的达标线。
+    /// - Vmaf → 只看 vmaf_threshold
+    /// - Ssim → 只看 ssim_threshold
+    /// - Both → 两个都必须达标（不是取较低者比同一个阈值）
+    pub fn passes_with(self, s: &Score, vmaf_threshold: f64, ssim_threshold: f64) -> bool {
+        match self {
+            Self::Vmaf => s.vmaf >= vmaf_threshold,
+            Self::Ssim => s.ssim.is_some_and(|v| v * 100.0 >= ssim_threshold),
+            Self::Both => {
+                s.vmaf >= vmaf_threshold && s.ssim.is_some_and(|v| v * 100.0 >= ssim_threshold)
+            }
+        }
     }
 
     /// UI 提示：阈值的含义
     pub fn threshold_hint(self) -> &'static str {
         match self {
             Self::Vmaf => "VMAF 0–100",
-            Self::Ssim => "SSIM×100（0.9000 记作 90）",
-            Self::Both => "两者都 ≥ 该值（取较低者比）",
+            Self::Ssim => "SSIM×100（0.9500 记作 95）",
+            Self::Both => "VMAF 与 SSIM×100 各有独立阈值，两个都要达标",
         }
     }
 }
@@ -191,7 +212,10 @@ pub struct SearchConfig {
     pub at: Vec<String>,
     pub center: bool,
     pub clip: f64,
+    /// VMAF 达标线（0–100）
     pub threshold: f64,
+    /// SSIM 达标线，按 SSIM×100 计（默认 95 = 0.9500）
+    pub ssim_threshold: f64,
     pub model: String,
     pub codec: String,
     pub preset: String,
@@ -222,9 +246,15 @@ impl SearchConfig {
         }
         if !self.threshold.is_finite() || !(0.0..=100.0).contains(&self.threshold) {
             bail!(
-                "目标阈值必须落在 0–100（当前 {}；当前判定指标 {}）",
+                "VMAF 目标阈值必须落在 0–100（当前 {}；当前判定指标 {}）",
                 self.threshold,
                 self.target.label()
+            );
+        }
+        if !self.ssim_threshold.is_finite() || !(0.0..=100.0).contains(&self.ssim_threshold) {
+            bail!(
+                "SSIM 目标阈值必须落在 0–100（0.95 记作 95；当前 {}）",
+                self.ssim_threshold
             );
         }
         if self.clip_skip == 0 {
@@ -1985,7 +2015,7 @@ fn search_one(
             h,
             log,
         )?;
-        if cfg.target.passes(&s, cfg.threshold) {
+        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
             hi = Some(h);
             let below: Vec<u32> = rates.iter().copied().filter(|&r| r < h).collect();
             for r in below.iter().rev() {
@@ -2000,7 +2030,7 @@ fn search_one(
                     *r,
                     log,
                 )?;
-                if cfg.target.passes(&sr, cfg.threshold) {
+                if cfg.target.passes_with(&sr, cfg.threshold, cfg.ssim_threshold) {
                     hi = Some(*r);
                 } else {
                     lo = Some(*r);
@@ -2021,7 +2051,7 @@ fn search_one(
                     r,
                     log,
                 )?;
-                if cfg.target.passes(&sr, cfg.threshold) {
+                if cfg.target.passes_with(&sr, cfg.threshold, cfg.ssim_threshold) {
                     hi = Some(r);
                     break;
                 }
@@ -2035,7 +2065,7 @@ fn search_one(
             for (k, s) in res {
                 cache.insert(k, s);
                 trials.push(s.to_trial(k));
-                if hi.is_none() && cfg.target.passes(&s, cfg.threshold) {
+                if hi.is_none() && cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
                     hi = Some(k);
                 }
             }
@@ -2069,7 +2099,7 @@ fn search_one(
             lo,
             log,
         )?;
-        if !cfg.target.passes(&s, cfg.threshold) {
+        if !cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
             break;
         }
         hi = lo;
@@ -2106,7 +2136,7 @@ fn search_one(
             mid,
             log,
         )?;
-        if cfg.target.passes(&s, cfg.threshold) {
+        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
             hi = mid;
         } else {
             lo = mid;
@@ -2134,7 +2164,7 @@ fn search_one(
             probe,
             log,
         )?;
-        if cfg.target.passes(&s, cfg.threshold) {
+        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
             best = probe;
         } else {
             lo = probe;
@@ -2154,7 +2184,7 @@ fn search_one(
             probe_up,
             log,
         )?;
-        if cfg.target.passes(&s, cfg.threshold) {
+        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
             best = probe_up;
         }
     }
@@ -2267,7 +2297,7 @@ where
         match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), hint, &log) {
             Ok((kbps, score, trials)) => {
                 hint = Some(kbps);
-                let pass = cfg.target.passes(&score, cfg.threshold);
+                let pass = cfg.target.passes_with(&score, cfg.threshold, cfg.ssim_threshold);
                 log(&format!(
                     "  => {} {} kbps, {}",
                     if pass { "达标" } else { "未达标" },
@@ -2445,6 +2475,7 @@ mod tests {
             center: true,
             clip: 15.0,
             threshold: 95.0,
+            ssim_threshold: 95.0,
             model: "vmaf_v1.0.16_3d0h".into(),
             codec: "av1_nvenc".into(),
             preset: String::new(),
@@ -2754,10 +2785,21 @@ mod tests {
         // SSIM 按 ×100 折算
         assert!(TargetMetric::Ssim.passes(&s, 96.0));
         assert!(!TargetMetric::Ssim.passes(&s, 96.1));
-        // 两者取低：VMAF 95 与 SSIM 96 里取 95
+        // 单阈值兼容路径：两者取低
         assert!(TargetMetric::Both.passes(&s, 95.0));
         assert!(!TargetMetric::Both.passes(&s, 95.5));
         assert_eq!(TargetMetric::Both.score(&s), Some(95.0));
+
+        // 双阈值：VMAF 90 + SSIM 0.95（记作 95），两项各自独立达标
+        assert!(TargetMetric::Both.passes_with(&s, 90.0, 95.0));
+        assert!(TargetMetric::Both.passes_with(&s, 95.0, 95.0));
+        // SSIM 0.96 没到 0.97：即便 VMAF 很高也不达标
+        assert!(!TargetMetric::Both.passes_with(&s, 99.0, 97.0));
+        // VMAF 不够：SSIM 再高也不达标
+        assert!(!TargetMetric::Both.passes_with(&s, 96.0, 95.0));
+        // 只看 SSIM 时 VMAF 阈值不参与
+        assert!(TargetMetric::Ssim.passes_with(&s, 100.0, 95.0));
+        assert!(!TargetMetric::Ssim.passes_with(&s, 0.0, 97.0));
 
         // SSIM 缺失时只有 VMAF 能判定
         let no_ssim = Score { ssim: None, ..s };
