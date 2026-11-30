@@ -20,8 +20,11 @@ export CXX="$TOOLCHAIN/$HOST$API-clang++"
 export AR="$TOOLCHAIN/llvm-ar"
 export RANLIB="$TOOLCHAIN/llvm-ranlib"
 export SYSROOT="$NDK/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
-export CFLAGS="-O2 -fPIC -static"
-export CXXFLAGS="-O2 -fPIC -static"
+# 不能给 CFLAGS 加 -static：FFmpeg configure 会继承它，导致所有链接测试
+# 都走静态模式，而 --extra-libs 里的 -lc++_shared 是动态库，静态模式下
+# 连空 main 都会链接失败（ld.lld 不报具体符号）。
+export CFLAGS="-O2 -fPIC"
+export CXXFLAGS="-O2 -fPIC"
 # NDK 的 CMake toolchain 把 CMAKE_AR 写成裸名 llvm-ar；
 # 必须把 toolchain bin 加进 PATH，否则 SVT-AV1 静态库链接时找不到它。
 export PATH="$TOOLCHAIN:$PATH"
