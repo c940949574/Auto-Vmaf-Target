@@ -123,15 +123,15 @@ if ! ./configure \
   --extra-libs="-lm $CXX_LIB_DIR/libc++_static.a $CXX_LIB_DIR/libc++abi.a" \
   --pkg-config="$(command -v pkg-config)" \
   --pkg-config-flags="--static" \
-  --enable-static --disable-shared \
+  --enable-static --disable-shared --disable-pie \
   --enable-gpl --enable-version3 \
   --enable-libvmaf --enable-libsvtav1 \
   --enable-filter=xpsnr --enable-filter=ssim \
   --enable-encoder=libsvtav1 \
   --enable-protocol=file --enable-demuxer=matroska,mov,flv \
   --enable-muxer=matroska,null; then
-  echo "=== FFmpeg configure 失败，config.log 尾部 ==="
-  tail -80 ffbuild/config.log 2>/dev/null
+  echo "=== FFmpeg configure 失败，config.log 中的错误 ==="
+  grep -iE "error|undefined|cannot|not found" ffbuild/config.log 2>/dev/null | tail -25
   exit 1
 fi
 if ! make -j"$(nproc)"; then
