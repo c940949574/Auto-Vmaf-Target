@@ -76,6 +76,35 @@ EOF
 meson compile -C vmaf-build -j"$(nproc)"
 meson install -C vmaf-build
 
+# ---------- dav1d（AV1 软件解码，VMAF 比对必需） ----------
+# 我们压的是 AV1，比对时要解码参考/压制片段。FFmpeg 自带的 av1 原生解码器
+# 在 MuMu 的 arm64 翻译层上报 "Function not implemented"（硬件路径不可用），
+# 而 PC 版 BtbN 构建带的是 dav1d。这里交叉编译 dav1d 给 ffmpeg 用。
+fetch "https://code.videolan.org/videolan/dav1d/-/archive/1.4.0/dav1d-1.4.0.tar.gz" dav1d.tar.gz
+[ -d dav1d-1.4.0 ] || tar xzf dav1d.tar.gz
+meson setup dav1d-build dav1d-1.4.0 \
+  --prefix="$PREFIX" --default-library=static \
+  -Denable_tests=false -Denable_tools=false -Denable_docs=false \
+  --cross-file=/dev/stdin <<EOF
+[binaries]
+c = '$CC'
+cpp = '$CXX'
+ar = '$AR'
+strip = '$TOOLCHAIN/llvm-strip'
+pkgconfig = 'pkg-config'
+
+[host_machine]
+system = 'android'
+cpu_family = 'aarch64'
+cpu = 'aarch64'
+endian = 'little'
+
+[built-in options]
+c_args = ['-O2', '-fPIC']
+EOF
+meson compile -C dav1d-build -j"$(nproc)"
+meson install -C dav1d-build
+
 # ---------- SVT-AV1 2.3.0 ----------
 fetch "https://gitlab.com/AOMediaCodec/SVT-AV1/-/archive/v2.3.0/SVT-AV1-v2.3.0.tar.gz" svt.tar.gz
 [ -d SVT-AV1-v2.3.0 ] || tar xzf svt.tar.gz
@@ -131,9 +160,10 @@ if ! ./configure \
   --pkg-config-flags="--static" \
   --enable-static --disable-shared --disable-doc \
   --enable-gpl --enable-version3 \
-  --enable-libvmaf --enable-libsvtav1 \
+  --enable-libvmaf --enable-libsvtav1 --enable-libdav1d \
   --enable-filter=xpsnr --enable-filter=ssim \
   --enable-encoder=libsvtav1 \
+  --enable-decoder=libdav1d \
   --enable-protocol=file --enable-demuxer=matroska,mov,flv \
   --enable-muxer=matroska,null; then
   echo "=== FFmpeg configure 失败，config.log 最后 40 行 ==="

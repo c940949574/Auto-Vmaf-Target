@@ -359,7 +359,7 @@ impl App {
             rx,
             show_docs: false,
             video_path_input: String::new(),
-            show_video_list: false,
+            show_video_list: cfg!(target_os = "android"),
             tx,
         }
     }

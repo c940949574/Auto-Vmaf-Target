@@ -16,6 +16,7 @@ eframe = { version = "0.31", features = ["android-native-activity"] }
 winit = { version = "0.30", features = ["android-native-activity"] }
 android_logger = "0.15"
 log = "0.4"
+jni = "0.21"
 
 # cargo-apk 读取的元数据
 [package.metadata.android]
