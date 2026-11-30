@@ -1,8 +1,8 @@
 use crate::{
     EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, TargetMetric,
-    auto_cap_kbps, default_full_output_in, default_preset, detect_encoders, detect_metrics, detect_models,
-    encode_full, full_measure_only, global_recommendation, has_libvmaf, preset_choices,
-    probe_video, recommend_model, run_search, version_line,
+    auto_cap_kbps, codec_tag, default_full_output_in, default_preset, detect_encoders, detect_metrics,
+    detect_models, encode_full, full_measure_only, global_recommendation, has_libvmaf,
+    kbps_from_output_name, preset_choices, probe_video, recommend_model, run_search, version_line,
 };
 use eframe::egui;
 use std::fs::File;
@@ -158,14 +158,6 @@ pub fn android_files_dir() -> Option<PathBuf> {
         }
     }
     std::env::temp_dir().into()
-}
-
-/// 从 `<原名>_<编码器>_<码率>k.mkv` 里读回目标码率
-fn kbps_from_name(p: &Path) -> Option<u32> {
-    let stem = p.file_stem()?.to_string_lossy().to_string();
-    let tail = stem.rsplit('_').next()?;
-    let tail = tail.split('-').next()?;
-    tail.strip_suffix('k')?.parse().ok()
 }
 
 /// 平台差异适配层。桌面版保持原有行为；Android 版：
@@ -639,7 +631,7 @@ impl App {
                 .unwrap_or_else(|| "output".to_string());
             let p = td
                 .path()
-                .join(format!("{stem}_{}_{}k.mkv", cfg.codec, kbps));
+                .join(format!("{stem}_{}-{}.mkv", codec_tag(&cfg.codec), kbps));
             self.full_temp = Some(td);
             p
         };
@@ -691,7 +683,7 @@ impl App {
             return;
         }
         let skip = self.full_skip.max(1);
-        let hint = kbps_from_name(&out);
+        let hint = kbps_from_output_name(&out);
         self.full_measuring = true;
         self.full_report = None;
         self.log.push(format!(

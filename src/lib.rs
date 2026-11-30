@@ -677,6 +677,41 @@ pub fn recommend_model(width: u32, height: u32, fps: f64) -> &'static str {
     }
 }
 
+/// 输出文件名里的编码器短码：格式三字符 + 实现/后端三字母。
+/// 例如 `libsvtav1 → AV1SVT`、`hevc_qsv → 265QSV`、`av1_d3d12va → AV1D12`。
+/// 用 `-` 把码率与短码隔开，避免 `libsvtav14608k` 这种数字粘连误读。
+pub fn codec_tag(name: &str) -> String {
+    match name {
+        "libsvtav1" => return "AV1SVT".into(),
+        "libaom-av1" => return "AV1AOM".into(),
+        "librav1e" => return "AV1RAV".into(),
+        "libx264" => return "264X64".into(),
+        "libx265" => return "265X65".into(),
+        "libvpx-vp9" => return "VP9VPX".into(),
+        "libvvenc" => return "266VVE".into(),
+        _ => {}
+    }
+    let (codec, backend) = name.split_once('_').unwrap_or((name, ""));
+    let c = match codec {
+        "av1" => "AV1",
+        "hevc" => "265",
+        "h264" => "264",
+        other => other,
+    };
+    let b = match backend {
+        "nvenc" => "NVE",
+        "qsv" => "QSV",
+        "amf" => "AMF",
+        "vaapi" => "VAA",
+        "videotoolbox" => "VTB",
+        "mf" => "MFD",
+        "vulkan" => "VLK",
+        "d3d12va" => "D12",
+        other => other,
+    };
+    format!("{c}{b}").replace(['/', '\\', ':'], "_")
+}
+
 pub fn encoder_label(name: &str) -> String {
     match name {
         "libx264" => return "H.264 · x264 (CPU)".into(),
@@ -1423,27 +1458,51 @@ impl FullReport {
     }
 }
 
-/// 整片输出路径（指定目录）：`<原名>_<编码器>_<码率>k.mkv`。
+/// 整片输出路径（指定目录）：`<原名>_<短码>-<码率>.mkv`。
 /// 重名自动加序号，绝不覆盖已有文件。
 pub fn default_full_output_in(dir: &Path, src: &Path, codec: &str, kbps: u32) -> PathBuf {
     let stem = src
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "output".to_string());
-    let tag = codec.replace(['/', '\\', ':'], "_");
-    let mut cand = dir.join(format!("{stem}_{tag}_{kbps}k.mkv"));
+    let tag = codec_tag(codec);
+    let mut cand = dir.join(format!("{stem}_{tag}-{kbps}.mkv"));
     let mut n = 2;
     while cand.exists() {
-        cand = dir.join(format!("{stem}_{tag}_{kbps}k-{n}.mkv"));
+        cand = dir.join(format!("{stem}_{tag}-{kbps}-{n}.mkv"));
         n += 1;
     }
     cand
 }
 
-/// 默认整片输出路径：源文件同目录，`<原名>_<编码器>_<码率>k.mkv`。
+/// 默认整片输出路径：源文件同目录，`<原名>_<短码>-<码率>.mkv`。
 pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
     let dir = src.parent().unwrap_or_else(|| Path::new("."));
     default_full_output_in(dir, src, codec, kbps)
+}
+
+/// 从输出文件名读回目标码率，供全片测量复用。
+/// 新格式 `<短码>-<码率>[_OP<a>][-n]`；兼容旧格式 `<编码器>_<码率>k[-n]`。
+/// 末尾的重名序号 `-2` 用「至少 25 kbps」过滤掉，不会被误读成码率。
+pub fn kbps_from_output_name(p: &Path) -> Option<u32> {
+    let stem = p.file_stem()?.to_string_lossy().to_string();
+    let parts: Vec<&str> = stem.rsplit('_').collect();
+    for part in parts.iter().take(2).filter(|s| s.contains('-')) {
+        for tok in part.split('-') {
+            if let Ok(v) = tok.parse::<u32>() {
+                if v >= MIN_BITRATE_STEP_KBPS {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    for part in parts.iter().take(2) {
+        let head = part.split('-').next().unwrap_or("");
+        if let Some(v) = head.strip_suffix('k').and_then(|s| s.parse::<u32>().ok()) {
+            return Some(v);
+        }
+    }
+    None
 }
 
 /// 整片压缩：视频按给定码率重编，音频直接 copy。
@@ -2815,6 +2874,39 @@ mod tests {
     }
 
     #[test]
+    fn test_codec_tag_short_codes() {
+        assert_eq!(codec_tag("libsvtav1"), "AV1SVT");
+        assert_eq!(codec_tag("libaom-av1"), "AV1AOM");
+        assert_eq!(codec_tag("librav1e"), "AV1RAV");
+        assert_eq!(codec_tag("libx264"), "264X64");
+        assert_eq!(codec_tag("libx265"), "265X65");
+        assert_eq!(codec_tag("libvvenc"), "266VVE");
+        assert_eq!(codec_tag("libvpx-vp9"), "VP9VPX");
+        assert_eq!(codec_tag("av1_nvenc"), "AV1NVE");
+        assert_eq!(codec_tag("hevc_qsv"), "265QSV");
+        assert_eq!(codec_tag("h264_d3d12va"), "264D12");
+        assert_eq!(codec_tag("av1_d3d12va"), "AV1D12");
+        assert_eq!(codec_tag("hevc_videotoolbox"), "265VTB");
+    }
+
+    #[test]
+    fn test_kbps_from_output_name() {
+        let cases = [
+            ("rec_AV1SVT-4608_OP96.mkv", Some(4608)),
+            ("rec_AV1SVT-4608_OP96-2.mkv", Some(4608)),
+            ("rec_AV1SVT-4608.mkv", Some(4608)),
+            ("rec_AV1SVT-4608-2.mkv", Some(4608)),
+            ("rec_OP96.mkv", None),
+            ("rec_264NVE-1500.mkv", Some(1500)),
+            ("rec_av1_nvenc_1500k.mkv", Some(1500)),
+            ("rec_av1_nvenc_1500k-2.mkv", Some(1500)),
+        ];
+        for (name, want) in cases {
+            assert_eq!(kbps_from_output_name(Path::new(name)), want, "{name}");
+        }
+    }
+
+    #[test]
     fn test_default_full_output_never_overwrites() {
         let dir = std::env::temp_dir().join(format!("fullout_t{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -2823,11 +2915,11 @@ mod tests {
         std::fs::write(&src, b"x").unwrap();
 
         let first = default_full_output(&src, "av1_nvenc", 1500);
-        assert_eq!(first.file_name().unwrap(), "rec_av1_nvenc_1500k.mkv");
+        assert_eq!(first.file_name().unwrap(), "rec_AV1NVE-1500.mkv");
 
         std::fs::write(&first, b"x").unwrap();
         let second = default_full_output(&src, "av1_nvenc", 1500);
-        assert_eq!(second.file_name().unwrap(), "rec_av1_nvenc_1500k-2.mkv");
+        assert_eq!(second.file_name().unwrap(), "rec_AV1NVE-1500-2.mkv");
         assert_ne!(first, second);
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -2846,9 +2938,9 @@ mod tests {
 
         let p = default_full_output_in(&out_dir, &src, "av1_nvenc", 2000);
         assert_eq!(p.parent().unwrap(), out_dir.as_path());
-        assert_eq!(p.file_name().unwrap(), "rec_av1_nvenc_2000k.mkv");
+        assert_eq!(p.file_name().unwrap(), "rec_AV1NVE-2000.mkv");
         // 文件名里的码率能被读回来
-        assert!(p.to_string_lossy().ends_with("_2000k.mkv"));
+        assert!(p.to_string_lossy().ends_with("_AV1NVE-2000.mkv"));
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -280,10 +280,10 @@ pub fn default_output(input: &Path, kbps: u32) -> PathBuf {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "opus".into());
     let base = input.parent().unwrap_or(Path::new("."));
-    let mut out = base.join(format!("{stem}_opus{kbps}.{ext}.opus"));
+    let mut out = base.join(format!("{stem}_OP{kbps}.{ext}.opus"));
     let mut n = 2;
     while out.exists() {
-        out = base.join(format!("{stem}_opus{kbps}.{ext}-{n}.opus"));
+        out = base.join(format!("{stem}_OP{kbps}.{ext}-{n}.opus"));
         n += 1;
     }
     out
@@ -381,10 +381,11 @@ pub fn default_target_output(
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "video".into());
     let base = input.parent().unwrap_or(Path::new("."));
+    let tag = crate::codec_tag(codec);
     let core = match target {
-        AudioTarget::Audio => format!("{stem}_opus{a_kbps}k"),
-        AudioTarget::Video => format!("{stem}_{codec}{v_kbps}k"),
-        AudioTarget::Both => format!("{stem}_{codec}{v_kbps}k_opus{a_kbps}k"),
+        AudioTarget::Audio => format!("{stem}_OP{a_kbps}"),
+        AudioTarget::Video => format!("{stem}_{tag}-{v_kbps}"),
+        AudioTarget::Both => format!("{stem}_{tag}-{v_kbps}_OP{a_kbps}"),
     };
     let mut out = base.join(format!("{core}.mkv"));
     let mut n = 2;
@@ -402,10 +403,10 @@ pub fn default_video_output(input: &Path, kbps: u32) -> PathBuf {
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "video".into());
     let base = input.parent().unwrap_or(Path::new("."));
-    let mut out = base.join(format!("{stem}_opus{kbps}k.mkv"));
+    let mut out = base.join(format!("{stem}_OP{kbps}.mkv"));
     let mut n = 2;
     while out.exists() {
-        out = base.join(format!("{stem}_opus{kbps}k-{n}.mkv"));
+        out = base.join(format!("{stem}_OP{kbps}-{n}.mkv"));
         n += 1;
     }
     out
@@ -565,10 +566,10 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let input = d.path().join("song.flac");
         let a = default_output(&input, 75);
-        assert_eq!(a.file_name().unwrap(), "song_opus75.flac.opus");
+        assert_eq!(a.file_name().unwrap(), "song_OP75.flac.opus");
         fs::write(&a, b"x").unwrap();
         let b = default_output(&input, 75);
-        assert_eq!(b.file_name().unwrap(), "song_opus75.flac-2.opus");
+        assert_eq!(b.file_name().unwrap(), "song_OP75.flac-2.opus");
     }
 
     #[test]
@@ -580,10 +581,10 @@ mod tests {
         let d = tempfile::TempDir::new().unwrap();
         let input = d.path().join("clip.mp4");
         let a = default_video_output(&input, 75);
-        assert_eq!(a.file_name().unwrap(), "clip_opus75k.mkv");
+        assert_eq!(a.file_name().unwrap(), "clip_OP75.mkv");
         fs::write(&a, b"x").unwrap();
         let b = default_video_output(&input, 75);
-        assert_eq!(b.file_name().unwrap(), "clip_opus75k-2.mkv");
+        assert_eq!(b.file_name().unwrap(), "clip_OP75-2.mkv");
     }
 
     #[test]
@@ -599,19 +600,19 @@ mod tests {
             default_target_output(&input, AudioTarget::Audio, "h264_nvenc", 3000, 75)
                 .file_name()
                 .unwrap(),
-            "clip_opus75k.mkv"
+            "clip_OP75.mkv"
         );
         assert_eq!(
             default_target_output(&input, AudioTarget::Video, "h264_nvenc", 3000, 75)
                 .file_name()
                 .unwrap(),
-            "clip_h264_nvenc3000k.mkv"
+            "clip_264NVE-3000.mkv"
         );
         assert_eq!(
             default_target_output(&input, AudioTarget::Both, "h264_nvenc", 3000, 75)
                 .file_name()
                 .unwrap(),
-            "clip_h264_nvenc3000k_opus75k.mkv"
+            "clip_264NVE-3000_OP75.mkv"
         );
     }
 }
