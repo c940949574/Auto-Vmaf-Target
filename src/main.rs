@@ -387,7 +387,25 @@ fn main() -> Result<()> {
             autovmaftarget::audio::default_target_output(&input, target, &cfg.codec, v_kbps, rec.kbps)
         });
         let logger = |s: &str| println!("  {s}");
-        autovmaftarget::audio::process_video(&ffmpeg, &cfg, v_kbps, rec.kbps, target, &out, &logger)?;
+        autovmaftarget::audio::process_video(
+            &ffmpeg,
+            &cfg,
+            v_kbps,
+            rec.kbps,
+            target,
+            &out,
+            &logger,
+            &|p| {
+                let speed = p.speed.map(|s| format!(" · {s:.1}x")).unwrap_or_default();
+                match p.kbps {
+                    Some(k) => logger(&format!(
+                        "压缩 {:.0}% · {k} kbps{speed}",
+                        p.pct * 100.0
+                    )),
+                    None => logger(&format!("压缩 {:.0}%{speed}", p.pct * 100.0)),
+                }
+            },
+        )?;
         return Ok(());
     }
 

@@ -1,5 +1,5 @@
 use crate::{
-    EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, TargetMetric,
+    EncodeProgress, EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, TargetMetric,
     auto_cap_kbps, codec_tag, default_full_output_in, default_preset, detect_encoders, detect_metrics,
     detect_models, encode_full, full_measure_only, global_recommendation, has_libvmaf,
     kbps_from_output_name, preset_choices, probe_video, recommend_model, run_search, version_line,
@@ -31,6 +31,8 @@ pub enum Ev {
     },
     /// 整片压缩完成，附成品路径
     FullEncoded(PathBuf),
+    /// 压缩进度：百分比 + 实时码率 + 速度
+    EncodeProgress(EncodeProgress),
     /// 整片测量完成
     FullMeasured(Box<FullReport>),
     FullErr(String),
@@ -104,6 +106,8 @@ pub struct App {
     full_encoding: bool,
     full_measuring: bool,
     full_report: Option<FullReport>,
+    /// 压缩中的实时状态文本（码率/速度）
+    encode_status: Option<String>,
     rx: Receiver<Ev>,
     tx: Sender<Ev>,
     /// 是否显示「编码器说明」窗口
@@ -416,6 +420,7 @@ impl App {
             full_encoding: false,
             full_measuring: false,
             full_report: None,
+            encode_status: None,
             rx,
             show_docs: false,
             video_path_input: String::new(),
@@ -659,7 +664,11 @@ impl App {
             let logger = move |s: &str| {
                 let _ = log_tx.send(Ev::Log(s.to_string()));
             };
-            match encode_full(&cfg, kbps, &out, &logger) {
+            let ptx = tx.clone();
+            let progress = move |p: EncodeProgress| {
+                let _ = ptx.send(Ev::EncodeProgress(p));
+            };
+            match encode_full(&cfg, kbps, &out, &logger, &progress) {
                 Ok(()) => {
                     let _ = tx.send(Ev::FullEncoded(out));
                 }
@@ -892,7 +901,13 @@ impl App {
                 let logger = move |s: &str| {
                     let _ = tx_log.send(Ev::Log(s.to_string()));
                 };
-                crate::audio::process_video(&ffmpeg, &c, v_kbps, kbps, target, &out, &logger)
+                let tx_prog = tx.clone();
+                let progress = move |p: EncodeProgress| {
+                    let _ = tx_prog.send(Ev::EncodeProgress(p));
+                };
+                crate::audio::process_video(
+                    &ffmpeg, &c, v_kbps, kbps, target, &out, &logger, &progress,
+                )
             } else if mux_back {
                 crate::audio::encode_video_audio(&ffmpeg, &input, kbps, &out)
             } else {
@@ -981,6 +996,7 @@ impl App {
                 }
                 Ev::AudioEncoded(out) => {
                     self.audio_busy = false;
+                    self.encode_status = None;
                     self.log.push(format!("音频压缩完成 -> {}", out.display()));
                     self.full_out = Some(out);
                     // 纯音频输入没有原片画面，量不了 VMAF/PSNR
@@ -990,6 +1006,17 @@ impl App {
                 }
                 Ev::Log(s) => self.log.push(s),
                 Ev::Progress(p) => self.progress = p,
+                Ev::EncodeProgress(p) => {
+                    self.progress = p.pct;
+                    let mut parts = Vec::new();
+                    if let Some(k) = p.kbps {
+                        parts.push(format!("{k} kbps"));
+                    }
+                    if let Some(s) = p.speed {
+                        parts.push(format!("{s:.1}x"));
+                    }
+                    self.encode_status = Some(parts.join(" · "));
+                }
                 Ev::Done {
                     rows,
                     meta,
@@ -1022,6 +1049,7 @@ impl App {
                 }
                 Ev::FullEncoded(out) => {
                     self.full_encoding = false;
+                    self.encode_status = None;
                     self.log.push(format!("全片压缩完成 -> {}", out.display()));
                     self.full_out = Some(out);
                     if self.auto_measure {
@@ -1036,6 +1064,7 @@ impl App {
                 Ev::FullErr(e) => {
                     self.full_encoding = false;
                     self.full_measuring = false;
+                    self.encode_status = None;
                     self.log.push(format!("全片处理失败: {e}"));
                 }
                 Ev::Error(e) => {
@@ -1608,7 +1637,12 @@ impl eframe::App for App {
                 }
             });
 
-            if self.running || self.progress > 0.0 {
+            if self.running
+                || (self.progress > 0.0
+                    && !self.full_encoding
+                    && !self.audio_busy
+                    && !self.full_measuring)
+            {
                 ui.add(egui::ProgressBar::new(self.progress).show_percentage());
             }
 
@@ -1750,11 +1784,17 @@ impl eframe::App for App {
                 if self.full_encoding || self.audio_busy {
                     ui.spinner();
                     ui.label("压缩中…");
+                    if let Some(s) = &self.encode_status {
+                        ui.label(egui::RichText::new(s).small().weak());
+                    }
                 } else if self.full_measuring {
                     ui.spinner();
                     ui.label("测量中…");
                 }
             });
+            if self.full_encoding || self.audio_busy {
+                ui.add(egui::ProgressBar::new(self.progress).show_percentage());
+            }
             ui.checkbox(&mut self.auto_full, "搜索出达标码率后自动压全片")
                 .on_hover_text(
                     "搜索一结束就用建议码率开始全片压缩；没有达标片段时不启动，也不会覆盖已有成品",

@@ -2,6 +2,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
@@ -1505,8 +1506,118 @@ pub fn kbps_from_output_name(p: &Path) -> Option<u32> {
     None
 }
 
+/// ffmpeg `-progress pipe:1` 的一次进度快照。
+/// `kbps` 取 ffmpeg 的 `bitrate` 字段；`N/A` 时用 `total_size / out_time` 反推。
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct EncodeProgress {
+    pub pct: f32,
+    pub kbps: Option<u32>,
+    pub speed: Option<f64>,
+}
+
+/// 解析一个 `-progress` 输出块（以 `progress=` 行结束）。
+pub fn parse_ffmpeg_progress(block: &str, duration: f64) -> Option<EncodeProgress> {
+    let mut time_us = 0u64;
+    let mut total_size = 0u64;
+    let mut bitrate = None;
+    let mut speed = None;
+    let mut saw_progress = false;
+    for line in block.lines() {
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let v = v.trim();
+        match k {
+            "out_time_us" => time_us = v.parse().unwrap_or(0),
+            "total_size" => total_size = v.parse().unwrap_or(0),
+            "bitrate" if v != "N/A" => {
+                bitrate = v
+                    .strip_suffix("kbits/s")
+                    .map(str::trim)
+                    .and_then(|s| s.parse::<f64>().ok());
+            }
+            "speed" if v != "N/A" => {
+                speed = v.trim_end_matches('x').trim().parse::<f64>().ok();
+            }
+            "progress" => saw_progress = true,
+            _ => {}
+        }
+    }
+    if !saw_progress {
+        return None;
+    }
+    let kbps = bitrate.map(|b| b.round() as u32).or_else(|| {
+        let secs = time_us as f64 / 1_000_000.0;
+        if secs > 0.0 && total_size > 0 {
+            Some(((total_size as f64 * 8.0 / secs) / 1000.0).round() as u32)
+        } else {
+            None
+        }
+    });
+    let pct = if duration > 0.0 {
+        (time_us as f64 / 1_000_000.0 / duration).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    Some(EncodeProgress {
+        pct: pct as f32,
+        kbps,
+        speed,
+    })
+}
+
+/// 跑 ffmpeg 并逐块转发进度；失败时带 stderr 尾部。
+fn run_encode_with_progress(
+    cmd: &mut Command,
+    duration: f64,
+    progress: &dyn Fn(EncodeProgress),
+) -> Result<()> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().context("无法启动 ffmpeg")?;
+    let stderr = child.stderr.take().context("无法读取 ffmpeg 错误输出")?;
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = BufReader::new(stderr).read_to_string(&mut s);
+        s
+    });
+    let stdout = child.stdout.take().context("无法读取 ffmpeg 进度")?;
+    let mut block = String::new();
+    for line in BufReader::new(stdout).lines() {
+        let Ok(line) = line else { break };
+        block.push_str(&line);
+        block.push('\n');
+        if line.starts_with("progress=") {
+            if let Some(p) = parse_ffmpeg_progress(&block, duration) {
+                progress(p);
+            }
+            block.clear();
+        }
+    }
+    let status = child.wait().context("等待 ffmpeg 结束失败")?;
+    let err_text = err_thread.join().unwrap_or_default();
+    if !status.success() {
+        let tail: String = err_text
+            .chars()
+            .rev()
+            .take(600)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        bail!("ffmpeg 退出码 {status}：{}", tail.trim());
+    }
+    Ok(())
+}
+
 /// 整片压缩：视频按给定码率重编，音频直接 copy。
-pub fn encode_full(cfg: &SearchConfig, kbps: u32, out: &Path, log: &dyn Fn(&str)) -> Result<()> {
+pub fn encode_full(
+    cfg: &SearchConfig,
+    kbps: u32,
+    out: &Path,
+    log: &dyn Fn(&str),
+    progress: &dyn Fn(EncodeProgress),
+) -> Result<()> {
+    let duration = probe_video(&cfg.ffprobe, &cfg.input)
+        .map(|m| m.duration)
+        .unwrap_or(0.0);
     let tuning = tuning_args(&cfg.codec, &cfg.preset, &cfg.tune);
     let no_tuning: Vec<String> = Vec::new();
     let rc_full = rate_control_args(&cfg.codec, kbps);
@@ -1518,6 +1629,9 @@ pub fn encode_full(cfg: &SearchConfig, kbps: u32, out: &Path, log: &dyn Fn(&str)
             .arg("-nostdin")
             .arg("-loglevel")
             .arg("error")
+            .arg("-progress")
+            .arg("pipe:1")
+            .arg("-nostats")
             .arg("-i")
             .arg(&cfg.input)
             .arg("-map")
@@ -1550,9 +1664,15 @@ pub fn encode_full(cfg: &SearchConfig, kbps: u32, out: &Path, log: &dyn Fn(&str)
     }
     let mut last_err: Option<anyhow::Error> = None;
     for (t, rc) in attempts {
+        // 降级重试时进度从头来，避免上一次尝试的 100% 留在界面上
+        progress(EncodeProgress::default());
         let mut cmd = build(t, rc);
-        match run_cmd(&mut cmd) {
+        match run_encode_with_progress(&mut cmd, duration, progress) {
             Ok(_) => {
+                progress(EncodeProgress {
+                    pct: 1.0,
+                    ..EncodeProgress::default()
+                });
                 log(&format!("整片输出 -> {}", out.display()));
                 return Ok(());
             }
@@ -1584,7 +1704,16 @@ pub fn full_verify(
         kbps,
         fmt_time(meta.duration)
     ));
-    encode_full(cfg, kbps, out, log)?;
+    encode_full(cfg, kbps, out, log, &|p| {
+        let speed = p.speed.map(|s| format!(" · {s:.1}x")).unwrap_or_default();
+        match p.kbps {
+            Some(k) => log(&format!(
+                "整片压缩 {:.0}% · {k} kbps{speed}",
+                p.pct * 100.0
+            )),
+            None => log(&format!("整片压缩 {:.0}%{speed}", p.pct * 100.0)),
+        }
+    })?;
     full_measure_only(cfg, out, Some(kbps), skip, log)
 }
 
@@ -2871,6 +3000,25 @@ mod tests {
         let v = combine_psnr(Some(45.0), Some(35.0), Some(35.0)).unwrap();
         assert!(v > 35.0 && v < 45.0, "实际 {v}");
         assert_eq!(combine_psnr(None, None, None), None);
+    }
+
+    #[test]
+    fn test_parse_ffmpeg_progress() {
+        let block = "frame=50\nfps=0.00\nbitrate= 169.5kbits/s\ntotal_size=61856\nout_time_us=2920000\nout_time=00:00:02.920000\nspeed=  29x\nprogress=end\n";
+        let p = parse_ffmpeg_progress(block, 3.0).unwrap();
+        assert!((p.pct - 0.9733).abs() < 0.01, "{}", p.pct);
+        assert_eq!(p.kbps, Some(170));
+        assert_eq!(p.speed, Some(29.0));
+
+        // bitrate/speed 为 N/A 时，码率从 total_size / out_time 反推
+        let block2 = "bitrate=N/A\ntotal_size=800000\nout_time_us=1000000\nspeed=N/A\nprogress=continue\n";
+        let p2 = parse_ffmpeg_progress(block2, 2.0).unwrap();
+        assert_eq!(p2.pct, 0.5);
+        assert_eq!(p2.kbps, Some(6400));
+        assert_eq!(p2.speed, None);
+
+        // 没有 progress= 行就不是完整块
+        assert!(parse_ffmpeg_progress("frame=10\n", 3.0).is_none());
     }
 
     #[test]
