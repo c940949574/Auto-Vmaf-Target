@@ -123,7 +123,7 @@ if ! ./configure \
   --extra-libs="-lm $CXX_LIB_DIR/libc++_static.a $CXX_LIB_DIR/libc++abi.a" \
   --pkg-config="$(command -v pkg-config)" \
   --pkg-config-flags="--static" \
-  --enable-static --disable-shared --disable-pie \
+  --enable-static --disable-shared \
   --enable-gpl --enable-version3 \
   --enable-libvmaf --enable-libsvtav1 \
   --enable-filter=xpsnr --enable-filter=ssim \
