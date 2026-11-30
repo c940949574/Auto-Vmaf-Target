@@ -130,8 +130,8 @@ if ! ./configure \
   --enable-encoder=libsvtav1 \
   --enable-protocol=file --enable-demuxer=matroska,mov,flv \
   --enable-muxer=matroska,null; then
-  echo "=== FFmpeg configure 失败，config.log 中的错误 ==="
-  grep -iE "error|undefined|cannot|not found" ffbuild/config.log 2>/dev/null | tail -25
+  echo "=== FFmpeg configure 失败，config.log 最后 40 行 ==="
+  tail -40 ffbuild/config.log 2>/dev/null || echo "无 config.log"
   exit 1
 fi
 if ! make -j"$(nproc)"; then
