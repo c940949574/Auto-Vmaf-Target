@@ -778,6 +778,16 @@ impl eframe::App for App {
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
+                // 应用 logo：与 PC 版同源
+                #[cfg(not(target_os = "android"))]
+                {
+                    let logo = egui::Image::from_bytes(
+                        "bytes://logo",
+                        include_bytes!("../assets/icon_128.rgba").to_vec(),
+                    )
+                    .fit_to_exact_size(egui::vec2(22.0, 22.0));
+                    ui.add(logo);
+                }
                 ui.heading("AutoVmafTarget");
                 ui.separator();
                 if self.detecting {
@@ -793,6 +803,9 @@ impl eframe::App for App {
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
             ui.add_space(4.0);
 
             ui.horizontal(|ui| {
@@ -1462,6 +1475,7 @@ impl eframe::App for App {
                         ui.monospace(line);
                     }
                 });
+            });
         });
 
         self.docs_window(ctx);
