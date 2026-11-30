@@ -195,23 +195,34 @@ pub fn resolve_seed(seed: u64) -> u64 {
     if seed == 0 { random_seed() } else { seed }
 }
 
-/// 最小有意义的码率步进：低于 25 kbps 的差别在 VMAF 上基本是噪声，
-/// 继续二分只会浪费编码时间。所有试验码率都对齐到它的整数倍。
+/// 码率网格的最小步进（低码率档）：低于 25 kbps 的差别在 VMAF 上基本是噪声。
+/// 更高码率按量级放粗，避免 3072→3075 这种没有意义的细分。
 pub const MIN_BITRATE_STEP_KBPS: u32 = 25;
 
-/// 把任意码率对齐到 25 kbps 的整数倍（向下取整，保证不越过上界）。
-/// 返回至少 `step`，避免出现 0 码率。
-pub fn snap_kbps(kbps: u32, step: u32) -> u32 {
-    let step = step.max(1);
+/// 按码率量级选择有意义的最小步进：
+/// `< 1000` 用 25 kbps 一格，`1000..5000` 用 50，`>= 5000` 用 100。
+/// 边界值 1000 / 5000 本身恰好是下一档网格的整数倍。
+pub fn bitrate_step_kbps(kbps: u32) -> u32 {
+    match kbps {
+        0..=999 => MIN_BITRATE_STEP_KBPS,
+        1000..=4999 => 50,
+        _ => 100,
+    }
+}
+
+/// 把任意码率对齐到「当前量级」的网格（向下取整，保证不越过上界）。
+/// 返回至少一格，避免出现 0 码率。
+pub fn snap_kbps(kbps: u32) -> u32 {
+    let step = bitrate_step_kbps(kbps);
     ((kbps / step) * step).max(step)
 }
 
-/// 复验/二分时相对当前码率的探针偏移，至少 25 kbps，且为 25 的整数倍。
+/// 复验/二分时相对当前码率的探针偏移：取 3% 并向上取整到当前量级的网格，
+/// 至少一格。向上取整保证偏移不小于 3%，不会在高码率上退化成细碎步进。
 fn probe_offset(kbps: u32) -> u32 {
-    snap_kbps(
-        ((kbps as f64 * 0.03).round() as u32).max(MIN_BITRATE_STEP_KBPS),
-        MIN_BITRATE_STEP_KBPS,
-    )
+    let step = bitrate_step_kbps(kbps);
+    let pct = (kbps as f64 * 0.03).ceil() as u32;
+    ((pct + step - 1) / step * step).max(step)
 }
 
 #[derive(Clone, Debug)]
@@ -1897,13 +1908,10 @@ pub fn sampling_plan(cfg: &SearchConfig, meta: &Meta) -> Result<SamplingPlan> {
 /// 码率候选阶梯：粗扫档位按上限/下限裁剪，并保证上限本身是一个候选点。
 pub fn bitrate_plan(cfg: &SearchConfig, meta: &Meta) -> Result<RatePlan> {
     // 上限：显式指定优先；否则取原片码率的 75%（压缩测试不必超过原片）
-    // 全部对齐到 25 kbps 网格，保证试验码率都是 N*25。
+    // 按码率量级对齐到 25/50/100 kbps 网格。
     let raw_cap = cfg.bitrate_max.unwrap_or_else(|| auto_cap_kbps(meta));
-    let cap = snap_kbps(raw_cap, MIN_BITRATE_STEP_KBPS);
-    let floor = cfg
-        .bitrate_min
-        .map(|f| snap_kbps(f, MIN_BITRATE_STEP_KBPS))
-        .unwrap_or(0);
+    let cap = snap_kbps(raw_cap);
+    let floor = cfg.bitrate_min.map(snap_kbps).unwrap_or(0);
     if floor > cap {
         bail!(
             "码率下限 {floor} kbps 高于上限 {cap} kbps\
@@ -2018,7 +2026,7 @@ fn search_one(
     let mut hi: Option<u32> = None;
     let mut lo: Option<u32> = None;
     if let Some(h) = hint
-        .map(|x| snap_kbps(x, MIN_BITRATE_STEP_KBPS))
+        .map(snap_kbps)
         .filter(|&x| x >= floor && x <= *rates.last().unwrap())
     {
         log(&format!("   沿用上一段结果 {h} kbps 作为起点"));
@@ -2102,10 +2110,7 @@ fn search_one(
     };
     // lo 还没落在实测的不达标点上（例如低位全达标），从最低档的 1/4 继续往下探
     let mut lo = lo.unwrap_or_else(|| {
-        snap_kbps(
-            (rates[0] / 4).max(MIN_BITRATE_STEP_KBPS).max(floor),
-            MIN_BITRATE_STEP_KBPS,
-        )
+        snap_kbps((rates[0] / 4).max(MIN_BITRATE_STEP_KBPS).max(floor))
     });
     while lo >= MIN_BITRATE_STEP_KBPS && lo < hi {
         if is_cancelled(cfg) {
@@ -2126,10 +2131,7 @@ fn search_one(
             break;
         }
         hi = lo;
-        let next = snap_kbps(
-            (lo / 2).max(MIN_BITRATE_STEP_KBPS).max(floor),
-            MIN_BITRATE_STEP_KBPS,
-        );
+        let next = snap_kbps((lo / 2).max(MIN_BITRATE_STEP_KBPS).max(floor));
         if next >= lo {
             break;
         }
@@ -2140,14 +2142,15 @@ fn search_one(
         if is_cancelled(cfg) {
             return Err(CancelledError.into());
         }
-        // 25 kbps 网格：中点对齐到 N*25。hi-lo ≤ 25 时网格上已无中间点，停止。
-        if hi <= lo || hi - lo <= MIN_BITRATE_STEP_KBPS {
+        // 按当前码率量级的网格收敛：高码率下 25 kbps 的细分没有意义。
+        let step = bitrate_step_kbps(hi);
+        if hi <= lo || hi - lo <= step {
             break;
         }
-        let mut mid = snap_kbps((lo + hi) / 2, MIN_BITRATE_STEP_KBPS);
+        let mut mid = snap_kbps((lo + hi) / 2);
         if mid <= lo || mid >= hi || cache.contains_key(&mid) {
             // 撞到已测点（或边界）：跳到下一个网格点
-            mid = snap_kbps(mid + MIN_BITRATE_STEP_KBPS, MIN_BITRATE_STEP_KBPS);
+            mid = snap_kbps(mid + bitrate_step_kbps(mid));
             if mid >= hi || cache.contains_key(&mid) {
                 break;
             }
@@ -2641,49 +2644,66 @@ mod tests {
     }
 
     #[test]
-    fn test_min_bitrate_step_and_probe_offset() {
+    fn test_bitrate_step_tiers() {
         assert_eq!(MIN_BITRATE_STEP_KBPS, 25);
-        // 3% 小于 25 kb 时，探针至少偏离 25 kb，否则落进 VMAF 噪声
-        assert_eq!(probe_offset(400), 25);
-        assert_eq!(probe_offset(800), 25);
-        // 3% 对齐到 25 网格：1000*3%=30 → 25，2000*3%=60 → 50
-        assert_eq!(probe_offset(1000), 25);
-        assert_eq!(probe_offset(2000), 50);
+        assert_eq!(bitrate_step_kbps(100), 25);
+        assert_eq!(bitrate_step_kbps(999), 25);
+        assert_eq!(bitrate_step_kbps(1000), 50);
+        assert_eq!(bitrate_step_kbps(3072), 50);
+        assert_eq!(bitrate_step_kbps(4999), 50);
+        assert_eq!(bitrate_step_kbps(5000), 100);
+        assert_eq!(bitrate_step_kbps(8000), 100);
+    }
 
-        // 所有探针偏移都是 25 的整数倍
-        for k in [25, 100, 333, 668, 1000, 4321] {
-            assert_eq!(probe_offset(k) % 25, 0, "probe_offset({k}) 不在网格上");
+    #[test]
+    fn test_probe_offset_rounds_up_to_tier_grid() {
+        // 3% 向上取整到当前量级网格，至少一格
+        assert_eq!(probe_offset(400), 25); // 12 → 25
+        assert_eq!(probe_offset(800), 25); // 24 → 25
+        assert_eq!(probe_offset(1000), 50); // 30 → 50（50 档）
+        assert_eq!(probe_offset(2000), 100); // 60 → 100
+        assert_eq!(probe_offset(3072), 100); // 92 → 100，不再是 25 级细碎步进
+        assert_eq!(probe_offset(5000), 200); // 150 → 200（100 档）
+        for k in [25, 100, 333, 668, 1000, 3072, 4321, 5000, 8000] {
+            let step = bitrate_step_kbps(k);
+            assert_eq!(probe_offset(k) % step, 0, "probe_offset({k}) 不在 {step} 网格上");
         }
     }
 
     #[test]
-    fn test_snap_kbps_grid() {
-        assert_eq!(snap_kbps(668, 25), 650);
-        assert_eq!(snap_kbps(434, 25), 425);
-        assert_eq!(snap_kbps(551, 25), 550);
-        assert_eq!(snap_kbps(25, 25), 25);
-        assert_eq!(snap_kbps(1, 25), 25); // 不会给出 0 码率
-        for k in [1, 24, 25, 26, 99, 100, 668, 3072, 9999] {
-            assert_eq!(snap_kbps(k, 25) % 25, 0);
+    fn test_snap_kbps_tiered_grid() {
+        assert_eq!(snap_kbps(668), 650); // <1000：25 一格
+        assert_eq!(snap_kbps(434), 425);
+        assert_eq!(snap_kbps(551), 550);
+        assert_eq!(snap_kbps(25), 25);
+        assert_eq!(snap_kbps(1), 25); // 不会给出 0 码率
+        assert_eq!(snap_kbps(1001), 1000); // 50 档
+        assert_eq!(snap_kbps(3072), 3050); // 50 档
+        assert_eq!(snap_kbps(5001), 5000); // 100 档
+        assert_eq!(snap_kbps(8073), 8000); // 100 档
+        for k in [1, 24, 25, 26, 99, 100, 668, 999, 1000, 1501, 3072, 4999, 5000, 8073, 9999] {
+            let snapped = snap_kbps(k);
+            assert_eq!(snapped % bitrate_step_kbps(snapped), 0, "snap_kbps({k}) 未对齐");
         }
 
-        // 码率计划的上限/候选点全部落在 25 网格上（即使原片 75% 不整除）
+        // 码率计划的上限/候选点全部落在对应量级的网格上（即使原片 75% 不整除）
         let mut cfg = test_cfg();
         let meta = Meta {
             width: 1920,
             height: 1080,
             fps: 30.0,
             duration: 60.0,
-            bitrate_kbps: Some(4096), // 75% = 3072，不整除 25
+            bitrate_kbps: Some(4096), // 75% = 3072，50 档向下对齐到 3050
         };
         let plan = bitrate_plan(&cfg, &meta).unwrap();
-        assert_eq!(plan.cap % 25, 0, "上限 {cap} 未对齐", cap = plan.cap);
+        assert_eq!(plan.cap, 3050);
+        assert_eq!(plan.cap % bitrate_step_kbps(plan.cap), 0);
         for r in &plan.rates {
-            assert_eq!(*r % 25, 0, "候选码率 {r} 未对齐");
+            assert_eq!(*r % bitrate_step_kbps(*r), 0, "候选码率 {r} 未对齐");
         }
         cfg.bitrate_min = Some(337); // 显式下限也不整除
         let plan = bitrate_plan(&cfg, &meta).unwrap();
-        assert_eq!(plan.floor % 25, 0);
+        assert_eq!(plan.floor % bitrate_step_kbps(plan.floor), 0);
     }
 
     #[test]
