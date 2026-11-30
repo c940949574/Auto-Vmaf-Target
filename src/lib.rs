@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 pub mod docs;
+pub mod gui_app;
 pub use docs::{DOC_NAMES, EncoderDoc, encoder_doc};
 
 pub const FFMPEG_CANDIDATES: &[&str] = &[
