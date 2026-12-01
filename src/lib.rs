@@ -1484,7 +1484,7 @@ pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
 
 /// 读成品的视频流 / 音频流实际码率（kbps）。流里没有 bit_rate 时返回 None。
 pub fn probe_av_kbps(ffprobe: &Path, path: &Path) -> (Option<u32>, Option<u32>) {
-    let rate = |sel: &str| -> Option<u32> {
+    let stream_rate = |sel: &str| -> Option<u32> {
         let out = Command::new(ffprobe)
             .args([
                 "-v",
@@ -1505,7 +1505,65 @@ pub fn probe_av_kbps(ffprobe: &Path, path: &Path) -> (Option<u32>, Option<u32>) 
             .next()
             .map(|b| (b / 1000) as u32)
     };
-    (rate("v:0"), rate("a:0"))
+
+    // MKV/WebM 不一定在 stream.bit_rate 里写值（ffprobe 返回 N/A），
+    // 此时按 packet 字节数 / 时长统计，只读容器不解码，分钟级片子不到 1 秒。
+    let packet_rate = |sel: &str, dur: f64| -> Option<u32> {
+        let out = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                sel,
+                "-show_entries",
+                "packet=size",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .ok()?;
+        let bytes: u64 = String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .sum();
+        if bytes > 0 && dur > 0.0 {
+            Some((bytes as f64 * 8.0 / dur / 1000.0).round() as u32)
+        } else {
+            None
+        }
+    };
+
+    let v = stream_rate("v:0");
+    let a = stream_rate("a:0");
+    if v.is_some() && a.is_some() {
+        return (v, a);
+    }
+    let dur_out = Command::new(ffprobe)
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "csv=p=0",
+        ])
+        .arg(path)
+        .output()
+        .ok();
+    let dur = dur_out.and_then(|o| {
+        String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter_map(|s| s.trim().parse::<f64>().ok())
+            .next()
+    });
+    let Some(dur) = dur else {
+        return (v, a);
+    };
+    (
+        v.or_else(|| packet_rate("v:0", dur)),
+        a.or_else(|| packet_rate("a:0", dur)),
+    )
 }
 
 /// 从输出文件名读回目标码率，供全片测量复用。

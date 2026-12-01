@@ -470,25 +470,6 @@ mod platform {
         None
     }
 
-    /// 选择视频。Android 上由上层填好 `video_path_input`，这里读它。
-    #[cfg(not(target_os = "android"))]
-    pub fn pick_video_file() -> Option<PathBuf> {
-        rfd::FileDialog::new()
-            .add_filter(
-                "视频 / 音频",
-                &[
-                    "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg",
-                    "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus",
-                ],
-            )
-            .pick_file()
-    }
-
-    #[cfg(target_os = "android")]
-    pub fn pick_video_file() -> Option<PathBuf> {
-        None // Android 走 GUI 里的路径输入框
-    }
-
     /// 多选视频文件（批处理入口）
     #[cfg(not(target_os = "android"))]
     pub fn pick_video_files() -> Vec<PathBuf> {
@@ -740,6 +721,7 @@ impl App {
         self.log.push("已恢复默认设置（退出后也会记住）".into());
     }
 
+    /// 选择视频 / 音频：桌面端一次可选多个文件，直接组成批处理队列
     fn pick_video(&mut self) {
         if self.detecting || self.ffprobe_path.as_os_str().is_empty() {
             self.log
@@ -747,37 +729,25 @@ impl App {
             return;
         }
         #[cfg(not(target_os = "android"))]
-        let picked = platform::pick_video_file();
+        {
+            let files = platform::pick_video_files();
+            if files.is_empty() {
+                return;
+            }
+            self.start_queue(files);
+        }
         #[cfg(target_os = "android")]
-        let picked = {
+        {
             let s = self.video_path_input.trim();
             if s.is_empty() {
                 self.log
                     .push("请在下方输入视频路径，或点「刷新列表」后点选".into());
-                None
-            } else {
-                Some(PathBuf::from(s))
+                return;
             }
-        };
-        let Some(p) = picked else {
-            return;
-        };
-        self.queue.clear();
-        self.batch_rows.clear();
-        self.load_first(&p);
-    }
-
-    /// 多选文件：直接作为批处理队列
-    fn pick_queue_files(&mut self) {
-        if self.detecting || self.ffprobe_path.as_os_str().is_empty() {
-            self.log.push("ffmpeg 仍在检测中，请稍后再选".into());
-            return;
+            self.queue.clear();
+            self.batch_rows.clear();
+            self.load_first(&PathBuf::from(s));
         }
-        let files = platform::pick_video_files();
-        if files.is_empty() {
-            return;
-        }
-        self.start_queue(files);
     }
 
     /// 选文件夹：扫描其中的视频/音频文件（不递归）作为队列
@@ -1308,7 +1278,7 @@ impl App {
                     &ffmpeg, &c, v_kbps, kbps, target, &out, &logger, &progress,
                 )
             } else if mux_back {
-                crate::audio::encode_video_audio(&ffmpeg, &input, kbps, &out, "画面未重编码")
+                crate::audio::encode_video_audio(&ffmpeg, &input, kbps, &out, "画面原样 copy，音轨 opus")
             } else {
                 crate::audio::encode_opus(&ffmpeg, &input, kbps, &out)
             };
@@ -1582,19 +1552,13 @@ impl eframe::App for App {
             ui.horizontal(|ui| {
                 if ui
                     .add_enabled(!self.detecting, egui::Button::new("选择视频 / 音频…"))
+                    .on_hover_text("可一次选多个文件，组成批处理队列")
                     .clicked()
                 {
                     self.pick_video();
                 }
                 #[cfg(not(target_os = "android"))]
                 {
-                    if ui
-                        .add_enabled(!self.detecting, egui::Button::new("多选文件…"))
-                        .on_hover_text("一次选多个文件，组成一个批处理队列")
-                        .clicked()
-                    {
-                        self.pick_queue_files();
-                    }
                     if ui
                         .add_enabled(!self.detecting, egui::Button::new("选择文件夹…"))
                         .on_hover_text("扫描文件夹内的视频/音频文件（不递归），组成批处理队列")
