@@ -572,7 +572,7 @@ mod platform {
     #[cfg(windows)]
     pub fn reveal_in_explorer(path: &Path) {
         let arg = format!("/select,\"{}\"", path.display());
-        let _ = std::process::Command::new("explorer").arg(arg).spawn();
+        let _ = crate::new_cmd("explorer").arg(arg).spawn();
     }
     #[cfg(not(windows))]
     pub fn reveal_in_explorer(_path: &Path) {}

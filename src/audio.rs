@@ -11,7 +11,6 @@ use rustfft::{FftPlanner, num_complex::Complex};
 use std::f32::consts::PI;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// 频谱分析结果
 #[derive(Clone, Debug, Default)]
@@ -69,7 +68,7 @@ fn run_status(cmd: &mut std::process::Command) -> Result<std::process::ExitStatu
 
 /// 用 ffprobe 判断是否含视频流；探测失败时回退扩展名
 pub fn has_video_stream(ffprobe: &Path, input: &Path) -> bool {
-    match Command::new(ffprobe)
+    match crate::new_cmd(ffprobe)
         .args([
             "-v",
             "error",
@@ -249,7 +248,7 @@ pub fn recommend(f: &AudioFeatures) -> AudioRecommendation {
 pub fn analyze_file(ffmpeg: &Path, input: &Path, seconds: f64) -> Result<AudioRecommendation> {
     let td = tempfile::TempDir::new().context("创建临时目录失败")?;
     let wav = td.path().join("sample.wav");
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = crate::new_cmd(ffmpeg);
     cmd.args([
             "-hide_banner",
             "-loglevel",
@@ -302,7 +301,7 @@ fn encode_opus_file(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Re
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
     }
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = crate::new_cmd(ffmpeg);
     cmd.args([
             "-hide_banner",
             "-loglevel",
@@ -472,7 +471,7 @@ pub fn mux_video_audio(
     }
     args.push(output.display().to_string());
     args.push("-y".into());
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = crate::new_cmd(ffmpeg);
     cmd.args(&args);
     let status = run_status(&mut cmd).with_context(|| "调用 ffmpeg 封装失败")?;
     if !status.success() {

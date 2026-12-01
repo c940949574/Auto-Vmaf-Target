@@ -9,6 +9,19 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+/// 统一创建子进程：Windows GUI 没有控制台，子进程默认会闪一个控制台窗口，
+/// 这里加 CREATE_NO_WINDOW 避免启动/探测/编码时狂弹窗口。
+pub(crate) fn new_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[cfg(target_os = "android")]
 pub mod android_media;
 pub mod audio;
@@ -387,9 +400,9 @@ pub fn request_stop(hard: bool) -> u8 {
         let pids: Vec<u32> = ACTIVE_PIDS.lock().map(|v| v.clone()).unwrap_or_default();
         for pid in pids {
             #[cfg(windows)]
-            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).output();
+            let _ = crate::new_cmd("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).output();
             #[cfg(not(windows))]
-            let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+            let _ = crate::new_cmd("kill").args(["-9", &pid.to_string()]).output();
         }
     }
     cur
@@ -976,7 +989,7 @@ fn which_in_path(name: &str) -> Option<PathBuf> {
 }
 
 pub fn has_libvmaf(ffmpeg: &Path) -> bool {
-    Command::new(ffmpeg)
+    crate::new_cmd(ffmpeg)
         .args(["-hide_banner", "-filters"])
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("libvmaf"))
@@ -1050,7 +1063,7 @@ pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
 }
 
 pub fn version_line(ffmpeg: &Path) -> String {
-    Command::new(ffmpeg)
+    crate::new_cmd(ffmpeg)
         .arg("-version")
         .output()
         .ok()
@@ -1065,7 +1078,7 @@ pub fn version_line(ffmpeg: &Path) -> String {
 
 pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
     let out = run_cmd(
-        Command::new(ffprobe)
+        crate::new_cmd(ffprobe)
             .args([
                 "-v",
                 "error",
@@ -1121,7 +1134,7 @@ pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
 }
 
 pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
-    let out = match Command::new(ffmpeg)
+    let out = match crate::new_cmd(ffmpeg)
         .args(["-hide_banner", "-encoders"])
         .output()
     {
@@ -1156,7 +1169,7 @@ pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
                 .iter()
                 .map(|(name, kind)| {
                     s.spawn(move || {
-                        let mut cmd = Command::new(ffmpeg);
+                        let mut cmd = crate::new_cmd(ffmpeg);
                         cmd.args([
                             "-hide_banner",
                             "-loglevel",
@@ -1230,7 +1243,7 @@ pub fn detect_models(ffmpeg: &Path) -> Vec<ModelInfo> {
                 .map(|name| {
                     s.spawn(move || {
                         let n: &str = name;
-                        let mut cmd = Command::new(ffmpeg);
+                        let mut cmd = crate::new_cmd(ffmpeg);
                         cmd.args([
                             "-hide_banner",
                             "-loglevel",
@@ -1282,7 +1295,7 @@ pub fn detect_models(ffmpeg: &Path) -> Vec<ModelInfo> {
 
 /// 把采样段切一次无损 FFV1 中间片段，后续所有码率试验复用，避免反复 seek 源。
 pub fn make_ref_clip(cfg: &SearchConfig, start: f64, out: &Path) -> Result<()> {
-    let mut cmd = Command::new(&cfg.ffmpeg);
+    let mut cmd = crate::new_cmd(&cfg.ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-nostdin")
         .arg("-loglevel")
@@ -1315,7 +1328,7 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
     let rc_bare = vec!["-b:v".to_string(), format!("{kbps}k")];
 
     let build = |tuning: &[String], rc: &[String]| {
-        let mut cmd = Command::new(&cfg.ffmpeg);
+        let mut cmd = crate::new_cmd(&cfg.ffmpeg);
         cmd.arg("-hide_banner")
             .arg("-nostdin")
             .arg("-loglevel")
@@ -1364,7 +1377,7 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
 
 /// 构建是否带 xpsnr 滤镜（FFmpeg 7.0 起才有）。
 pub fn has_filter(ffmpeg: &Path, name: &str) -> bool {
-    Command::new(ffmpeg)
+    crate::new_cmd(ffmpeg)
         .args(["-hide_banner", "-filters"])
         .output()
         .map(|o| {
@@ -1382,7 +1395,7 @@ pub fn has_xpsnr(ffmpeg: &Path) -> bool {
 /// libvmaf 是否带某个特征提取器（psnr / float_ssim / float_ms_ssim…）。
 /// 用 64x64 两帧跑一次，构建缺该特征会直接失败。
 pub fn has_vmaf_feature(ffmpeg: &Path, feature: &str) -> bool {
-    Command::new(ffmpeg)
+    crate::new_cmd(ffmpeg)
         .args([
             "-hide_banner",
             "-nostdin",
@@ -1545,7 +1558,7 @@ pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
 /// 读成品的视频流 / 音频流实际码率（kbps）。流里没有 bit_rate 时返回 None。
 pub fn probe_av_kbps(ffprobe: &Path, path: &Path) -> (Option<u32>, Option<u32>) {
     let stream_rate = |sel: &str| -> Option<u32> {
-        let out = Command::new(ffprobe)
+        let out = crate::new_cmd(ffprobe)
             .args([
                 "-v",
                 "error",
@@ -1569,7 +1582,7 @@ pub fn probe_av_kbps(ffprobe: &Path, path: &Path) -> (Option<u32>, Option<u32>) 
     // MKV/WebM 不一定在 stream.bit_rate 里写值（ffprobe 返回 N/A），
     // 此时按 packet 字节数 / 时长统计，只读容器不解码，分钟级片子不到 1 秒。
     let packet_rate = |sel: &str, dur: f64| -> Option<u32> {
-        let out = Command::new(ffprobe)
+        let out = crate::new_cmd(ffprobe)
             .args([
                 "-v",
                 "error",
@@ -1599,7 +1612,7 @@ pub fn probe_av_kbps(ffprobe: &Path, path: &Path) -> (Option<u32>, Option<u32>) 
     if v.is_some() && a.is_some() {
         return (v, a);
     }
-    let dur_out = Command::new(ffprobe)
+    let dur_out = crate::new_cmd(ffprobe)
         .args([
             "-v",
             "error",
@@ -1772,7 +1785,7 @@ pub fn encode_full(
     let (_, audio_kbps) = probe_av_kbps(&cfg.ffprobe, &cfg.input);
 
     let build = |tuning: &[String], rc: &[String]| {
-        let mut cmd = Command::new(&cfg.ffmpeg);
+        let mut cmd = crate::new_cmd(&cfg.ffmpeg);
         cmd.arg("-hide_banner")
             .arg("-nostdin")
             .arg("-loglevel")
@@ -2055,7 +2068,7 @@ fn measure_impl(
         ));
     }
 
-    let mut cmd = Command::new(ffmpeg);
+    let mut cmd = crate::new_cmd(ffmpeg);
     cmd.arg("-hide_banner")
         .arg("-nostdin")
         .arg("-loglevel")
