@@ -394,6 +394,7 @@ fn main() -> Result<()> {
         let logger = |s: &str| println!("  {s}");
         autovmaftarget::audio::process_video(
             &ffmpeg,
+            &ffprobe,
             &cfg,
             v_kbps,
             rec.kbps,

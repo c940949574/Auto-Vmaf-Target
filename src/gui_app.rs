@@ -1336,7 +1336,7 @@ impl App {
                     let _ = tx_prog.send(Ev::EncodeProgress(p));
                 };
                 crate::audio::process_video(
-                    &ffmpeg, &c, v_kbps, kbps, target, &out, &logger, &progress,
+                    &ffmpeg, &ffprobe, &c, v_kbps, kbps, target, &out, &logger, &progress,
                 )
             } else if mux_back {
                 let tx_log = tx.clone();
@@ -1344,7 +1344,7 @@ impl App {
                     let _ = tx_log.send(Ev::Log(s.to_string()));
                 };
                 crate::audio::encode_video_audio(
-                    &ffmpeg, &input, kbps, &out, "画面原样 copy，音轨 opus", &log,
+                    &ffmpeg, &ffprobe, &input, kbps, &out, "画面原样 copy，音轨 opus", &log,
                 )
             } else {
                 crate::audio::encode_opus(&ffmpeg, &input, kbps, &out)

@@ -1767,6 +1767,9 @@ pub fn encode_full(
     let no_tuning: Vec<String> = Vec::new();
     let rc_full = rate_control_args(&cfg.codec, kbps);
     let rc_bare = vec!["-b:v".to_string(), format!("{kbps}k")];
+    // Windows 资源管理器读 MKV 的 BPS 标签显示“总比特率”；默认不写就显示 0。
+    // 画面码率用目标值，音轨是 stream copy，用输入音轨实测值。
+    let (_, audio_kbps) = probe_av_kbps(&cfg.ffprobe, &cfg.input);
 
     let build = |tuning: &[String], rc: &[String]| {
         let mut cmd = Command::new(&cfg.ffmpeg);
@@ -1791,8 +1794,12 @@ pub fn encode_full(
             .arg("yuv420p")
             .arg("-c:a")
             .arg("copy")
-            .arg("-y")
-            .arg(out);
+            .arg("-metadata:s:v:0")
+            .arg(format!("BPS={}", kbps.saturating_mul(1000)));
+        if let Some(a) = audio_kbps {
+            cmd.arg("-metadata:s:a:0").arg(format!("BPS={}", a.saturating_mul(1000)));
+        }
+        cmd.arg("-y").arg(out);
         cmd
     };
 

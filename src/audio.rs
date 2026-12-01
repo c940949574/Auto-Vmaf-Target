@@ -426,34 +426,52 @@ pub fn default_video_output(input: &Path, kbps: u32) -> PathBuf {
 }
 
 /// 将独立 opus 音轨封装回视频：视频流 stream copy，不重新编码画面。
-pub fn mux_video_audio(ffmpeg: &Path, video: &Path, opus: &Path, output: &Path) -> Result<()> {
+pub fn mux_video_audio(
+    ffmpeg: &Path,
+    ffprobe: &Path,
+    video: &Path,
+    opus: &Path,
+    output: &Path,
+) -> Result<()> {
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
     }
+    // Windows 资源管理器读 MKV 的 BPS 标签显示“总比特率”，不写就显示 0。
+    let (v_kbps, _) = crate::probe_av_kbps(ffprobe, video);
+    let (_, a_kbps) = crate::probe_av_kbps(ffprobe, opus);
+    let mut args: Vec<String> = vec![
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-i".into(),
+        video.display().to_string(),
+        "-i".into(),
+        opus.display().to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-map".into(),
+        "1:a:0".into(),
+        "-c:v".into(),
+        "copy".into(),
+        "-c:a".into(),
+        "copy".into(),
+        "-map_metadata".into(),
+        "0".into(),
+        "-map_chapters".into(),
+        "0".into(),
+    ];
+    if let Some(v) = v_kbps {
+        args.push("-metadata:s:v:0".into());
+        args.push(format!("BPS={}", v.saturating_mul(1000)));
+    }
+    if let Some(a) = a_kbps {
+        args.push("-metadata:s:a:0".into());
+        args.push(format!("BPS={}", a.saturating_mul(1000)));
+    }
+    args.push(output.display().to_string());
+    args.push("-y".into());
     let mut cmd = Command::new(ffmpeg);
-    cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &video.display().to_string(),
-            "-i",
-            &opus.display().to_string(),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-c:v",
-            "copy",
-            "-c:a",
-            "copy",
-            "-map_metadata",
-            "0",
-            "-map_chapters",
-            "0",
-            &output.display().to_string(),
-            "-y",
-        ]);
+    cmd.args(&args);
     let status = run_status(&mut cmd).with_context(|| "调用 ffmpeg 封装失败")?;
     if !status.success() {
         bail!("封装视频失败（视频流可能不受 mkv 支持）");
@@ -467,6 +485,7 @@ pub fn mux_video_audio(ffmpeg: &Path, video: &Path, opus: &Path, output: &Path) 
 /// 所以这个函数只负责压缩+封装两步。
 pub fn encode_video_audio(
     ffmpeg: &Path,
+    ffprobe: &Path,
     video: &Path,
     kbps: u32,
     output: &Path,
@@ -480,7 +499,7 @@ pub fn encode_video_audio(
     let opus = td.path().join("audio.opus");
     // 静音版：这是封装用的临时音轨，不该打印成「输出」
     encode_opus_file(ffmpeg, video, kbps, &opus)?;
-    mux_video_audio(ffmpeg, video, &opus, output)?;
+    mux_video_audio(ffmpeg, ffprobe, video, &opus, output)?;
     let size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     log(&format!(
         "视频输出: {}（{:.1} MB，{}）",
@@ -497,6 +516,7 @@ pub fn encode_video_audio(
 /// - Both：先重编画面到临时文件，再把音轨换成 opus
 pub fn process_video(
     ffmpeg: &Path,
+    ffprobe: &Path,
     cfg: &crate::SearchConfig,
     v_kbps: u32,
     a_kbps: u32,
@@ -513,7 +533,7 @@ pub fn process_video(
     }
     match target {
         AudioTarget::Audio => {
-            encode_video_audio(ffmpeg, &cfg.input, a_kbps, out, "画面原样 copy，音轨 opus", log)
+            encode_video_audio(ffmpeg, ffprobe, &cfg.input, a_kbps, out, "画面原样 copy，音轨 opus", log)
         }
         AudioTarget::Video => crate::encode_full(cfg, v_kbps, out, log, progress),
         AudioTarget::Both => {
@@ -522,7 +542,7 @@ pub fn process_video(
             log("步骤 1/2：重编画面（音轨暂时原样 copy）");
             crate::encode_full(cfg, v_kbps, &mid, log, progress)?;
             log("步骤 2/2：音轨换成 opus，画面 stream copy");
-            encode_video_audio(ffmpeg, &mid, a_kbps, out, "画面已重编码，音轨 opus", log)?;
+            encode_video_audio(ffmpeg, ffprobe, &mid, a_kbps, out, "画面已重编码，音轨 opus", log)?;
             Ok(())
         }
     }
