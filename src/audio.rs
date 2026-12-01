@@ -58,6 +58,15 @@ pub fn looks_like_video(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// 运行 ffmpeg 并纳入停止管理：强停时可被 taskkill 精确命中
+fn run_status(cmd: &mut std::process::Command) -> Result<std::process::ExitStatus> {
+    use std::process::Stdio;
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    let mut child = cmd.spawn().with_context(|| "无法启动 ffmpeg")?;
+    let _guard = crate::PidGuard::new(&child);
+    child.wait().with_context(|| "等待 ffmpeg 结束失败")
+}
+
 /// 用 ffprobe 判断是否含视频流；探测失败时回退扩展名
 pub fn has_video_stream(ffprobe: &Path, input: &Path) -> bool {
     match Command::new(ffprobe)
@@ -240,8 +249,8 @@ pub fn recommend(f: &AudioFeatures) -> AudioRecommendation {
 pub fn analyze_file(ffmpeg: &Path, input: &Path, seconds: f64) -> Result<AudioRecommendation> {
     let td = tempfile::TempDir::new().context("创建临时目录失败")?;
     let wav = td.path().join("sample.wav");
-    let status = Command::new(ffmpeg)
-        .args([
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
             "-hide_banner",
             "-loglevel",
             "error",
@@ -258,9 +267,8 @@ pub fn analyze_file(ffmpeg: &Path, input: &Path, seconds: f64) -> Result<AudioRe
             "pcm_s16le",
             &wav.display().to_string(),
             "-y",
-        ])
-        .status()
-        .with_context(|| format!("调用 ffmpeg 失败：{}", ffmpeg.display()))?;
+        ]);
+    let status = run_status(&mut cmd).with_context(|| format!("调用 ffmpeg 失败：{}", ffmpeg.display()))?;
     if !status.success() {
         bail!("ffmpeg 抽取音频失败：{}", input.display());
     }
@@ -294,8 +302,8 @@ fn encode_opus_file(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Re
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
     }
-    let status = Command::new(ffmpeg)
-        .args([
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
             "-hide_banner",
             "-loglevel",
             "error",
@@ -312,9 +320,8 @@ fn encode_opus_file(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Re
             "on",
             &output.display().to_string(),
             "-y",
-        ])
-        .status()
-        .with_context(|| "调用 ffmpeg 编码失败")?;
+        ]);
+    let status = run_status(&mut cmd).with_context(|| "调用 ffmpeg 编码失败")?;
     if !status.success() {
         bail!("opus 编码失败");
     }
@@ -423,8 +430,8 @@ pub fn mux_video_audio(ffmpeg: &Path, video: &Path, opus: &Path, output: &Path) 
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
     }
-    let status = Command::new(ffmpeg)
-        .args([
+    let mut cmd = Command::new(ffmpeg);
+    cmd.args([
             "-hide_banner",
             "-loglevel",
             "error",
@@ -446,9 +453,8 @@ pub fn mux_video_audio(ffmpeg: &Path, video: &Path, opus: &Path, output: &Path) 
             "0",
             &output.display().to_string(),
             "-y",
-        ])
-        .status()
-        .with_context(|| "调用 ffmpeg 封装失败")?;
+        ]);
+    let status = run_status(&mut cmd).with_context(|| "调用 ffmpeg 封装失败")?;
     if !status.success() {
         bail!("封装视频失败（视频流可能不受 mkv 支持）");
     }

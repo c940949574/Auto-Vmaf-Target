@@ -83,6 +83,7 @@ struct GuiPrefs {
     audio_manual: bool,
     audio_video_mux: bool,
     audio_video_kbps: u32,
+    keep_partial: bool,
 }
 
 impl Default for GuiPrefs {
@@ -120,6 +121,7 @@ impl Default for GuiPrefs {
             audio_manual: false,
             audio_video_mux: true,
             audio_video_kbps: 0,
+            keep_partial: false,
         }
     }
 }
@@ -167,6 +169,7 @@ impl GuiPrefs {
             audio_manual: app.audio_manual,
             audio_video_mux: app.audio_video_mux,
             audio_video_kbps: app.audio_video_kbps,
+            keep_partial: app.keep_partial,
         }
     }
 }
@@ -335,6 +338,13 @@ pub struct App {
     audio_video_kbps: u32,
     audio_rec: Option<crate::audio::AudioRecommendation>,
     audio_busy: bool,
+    // ---- 停止控制 ----
+    /// 已点过一次停止（下一次点击 = 强停 kill）
+    stop_armed: bool,
+    /// 保留被停止任务留下的半成品（默认删除）
+    keep_partial: bool,
+    /// 当前正在写出的文件，强停后用于清理半成品
+    partial_out: Option<PathBuf>,
 }
 
 #[cfg(target_os = "android")]
@@ -661,6 +671,9 @@ impl App {
             audio_video_mux: prefs.audio_video_mux,
             audio_target: parse_audio_target_key(&prefs.audio_target),
             audio_video_kbps: prefs.audio_video_kbps,
+            stop_armed: false,
+            keep_partial: prefs.keep_partial,
+            partial_out: None,
             audio_rec: None,
             audio_busy: false,
             tx,
@@ -919,6 +932,9 @@ impl App {
         };
 
         self.cancel.store(false, Ordering::Relaxed);
+        crate::reset_stop();
+        self.stop_armed = false;
+        self.partial_out = None;
         self.running = true;
         self.progress = 0.0;
         self.log.clear();
@@ -999,6 +1015,9 @@ impl App {
             p
         };
 
+        crate::reset_stop();
+        self.stop_armed = false;
+        self.partial_out = Some(out.clone());
         self.full_encoding = true;
         self.full_report = None;
         self.full_out = None;
@@ -1051,6 +1070,9 @@ impl App {
         }
         let skip = self.full_skip.max(1);
         let hint = kbps_from_output_name(&out);
+        crate::reset_stop();
+        self.stop_armed = false;
+        self.partial_out = None;
         self.full_measuring = true;
         self.full_report = None;
         self.log.push(format!(
@@ -1247,6 +1269,9 @@ impl App {
         } else {
             crate::audio::default_output(&input, kbps)
         };
+        crate::reset_stop();
+        self.stop_armed = false;
+        self.partial_out = Some(out.clone());
         let tx = self.tx.clone();
         self.audio_busy = true;
         self.log.push(format!(
@@ -1297,6 +1322,21 @@ impl App {
                 }
             }
         });
+    }
+
+    /// 被强停时输出可能是不完整的半成品。默认删掉，勾了「保留半成品」才留下。
+    fn cleanup_partial(&mut self) {
+        if self.keep_partial || crate::stop_level() < 2 {
+            return;
+        }
+        if let Some(p) = self.partial_out.take() {
+            if p.is_file() {
+                match std::fs::remove_file(&p) {
+                    Ok(()) => self.log.push(format!("已删除半成品：{}", p.display())),
+                    Err(e) => self.log.push(format!("删除半成品失败：{e}")),
+                }
+            }
+        }
     }
 
     fn drain_events(&mut self) {
@@ -1499,11 +1539,13 @@ impl App {
                     self.full_measuring = false;
                     self.encode_status = None;
                     self.log.push(format!("全片处理失败: {e}"));
+                    self.cleanup_partial();
                 }
                 Ev::Error(e) => {
                     self.log.push(format!("错误: {e}"));
                     self.running = false;
                     self.detecting = false;
+                    self.cleanup_partial();
                 }
             }
         }
@@ -2110,10 +2152,29 @@ impl eframe::App for App {
                 {
                     self.export_csv();
                 }
-                if self.running && ui.button("停止").clicked() {
-                    self.cancel.store(true, Ordering::Relaxed);
-                    self.log
-                        .push("正在停止…（当前编码/比对会跑完再退出）".into());
+                let busy = self.running
+                    || self.full_encoding
+                    || self.full_measuring
+                    || self.audio_busy;
+                if busy {
+                    let label = if self.stop_armed { "立即终止" } else { "停止" };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label).color(egui::Color32::WHITE).strong(),
+                    )
+                    .fill(egui::Color32::from_rgb(190, 48, 48));
+                    if ui.add(btn).on_hover_text(
+                        "第一次：软停，当前 ffmpeg 跑完就退出；再点一次：立即杀掉 ffmpeg",
+                    ).clicked() {
+                        if !self.stop_armed {
+                            self.stop_armed = true;
+                            self.cancel.store(true, Ordering::Relaxed);
+                            crate::request_stop(false);
+                            self.log.push("已请求停止：当前步骤跑完就退出；再点一次立即终止".into());
+                        } else {
+                            crate::request_stop(true);
+                            self.log.push("立即终止：已杀掉当前 ffmpeg 进程".into());
+                        }
+                    }
                 }
                 if self.running {
                     ui.spinner();
@@ -2286,6 +2347,10 @@ impl eframe::App for App {
             ui.checkbox(&mut self.auto_measure, "压完全片后自动测量")
                 .on_hover_text(
                     "全片压缩一结束就对成品测 VMAF/PSNR，不用再点「全片测量」；手动测量仍可用",
+                );
+            ui.checkbox(&mut self.keep_partial, "停止时保留半成品")
+                .on_hover_text(
+                    "默认关：强停后删掉未完成的输出文件，避免被当成可用成品；勾上则保留供排查",
                 );
             ui.horizontal(|ui| {
                 ui.checkbox(&mut self.full_keep, "输出压缩后全片")

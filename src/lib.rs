@@ -5,8 +5,8 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
@@ -339,6 +339,60 @@ fn is_cancelled(cfg: &SearchConfig) -> bool {
         .as_ref()
         .map(|c| c.load(Ordering::Relaxed))
         .unwrap_or(false)
+        || stop_requested()
+}
+
+// ---- 停止控制：0=运行，1=软停（当前 ffmpeg 跑完再退），2=强停（kill 子进程） ----
+static STOP_LEVEL: AtomicU8 = AtomicU8::new(0);
+static ACTIVE_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn reset_stop() {
+    STOP_LEVEL.store(0, Ordering::SeqCst);
+    if let Ok(mut v) = ACTIVE_PIDS.lock() { v.clear(); }
+}
+
+pub fn stop_level() -> u8 {
+    STOP_LEVEL.load(Ordering::SeqCst)
+}
+
+pub fn stop_requested() -> bool {
+    stop_level() > 0
+}
+
+fn untrack_child(pid: u32) {
+    if let Ok(mut v) = ACTIVE_PIDS.lock() { v.retain(|p| *p != pid); }
+}
+
+/// 构造时注册 PID，离开作用域自动注销，异常路径也不会留下僵尸记录
+pub(crate) struct PidGuard(u32);
+impl PidGuard {
+    pub(crate) fn new(child: &std::process::Child) -> Self {
+        let pid = child.id();
+        if let Ok(mut v) = ACTIVE_PIDS.lock() { v.push(pid); }
+        Self(pid)
+    }
+}
+impl Drop for PidGuard {
+    fn drop(&mut self) { untrack_child(self.0); }
+}
+
+/// 请求停止。hard=false 软停；hard=true 立即 kill 所有活跃 ffmpeg。
+/// 返回当前级别（0/1/2）。
+pub fn request_stop(hard: bool) -> u8 {
+    let want = if hard { 2 } else { 1 };
+    let cur = STOP_LEVEL.load(Ordering::SeqCst);
+    if want > cur { STOP_LEVEL.store(want, Ordering::SeqCst); }
+    let cur = STOP_LEVEL.load(Ordering::SeqCst);
+    if cur >= 2 {
+        let pids: Vec<u32> = ACTIVE_PIDS.lock().map(|v| v.clone()).unwrap_or_default();
+        for pid in pids {
+            #[cfg(windows)]
+            let _ = Command::new("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).output();
+            #[cfg(not(windows))]
+            let _ = Command::new("kill").args(["-9", &pid.to_string()]).output();
+        }
+    }
+    cur
 }
 
 pub fn auto_parallel() -> usize {
@@ -875,9 +929,14 @@ pub fn rate_control_args(codec: &str, kbps: u32) -> Vec<String> {
 }
 
 fn run_cmd(cmd: &mut Command) -> Result<Output> {
-    let out = cmd
-        .output()
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    let child = cmd
+        .spawn()
         .with_context(|| format!("无法启动命令: {cmd:?}"))?;
+    let _guard = PidGuard::new(&child);
+    let out = child
+        .wait_with_output()
+        .with_context(|| format!("等待命令结束失败: {cmd:?}"))?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr);
         let tail = err.lines().rev().take(15).collect::<Vec<_>>().join("\n");
@@ -891,6 +950,7 @@ fn run_timeout(mut cmd: Command, secs: u64) -> Option<Output> {
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
     let mut child = cmd.spawn().ok()?;
+    let _guard = PidGuard::new(&child);
     let start = Instant::now();
     loop {
         match child.try_wait() {
@@ -1656,6 +1716,7 @@ fn run_encode_with_progress(
 ) -> Result<()> {
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().context("无法启动 ffmpeg")?;
+    let _guard = PidGuard::new(&child);
     let stderr = child.stderr.take().context("无法读取 ffmpeg 错误输出")?;
     let err_thread = std::thread::spawn(move || {
         let mut s = String::new();
