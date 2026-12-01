@@ -1782,6 +1782,8 @@ pub fn encode_full(
             .arg("-nostats")
             .arg("-i")
             .arg(&cfg.input)
+            .arg("-fflags")
+            .arg("+bitexact")
             .arg("-map")
             .arg("0:v:0")
             .arg("-map")

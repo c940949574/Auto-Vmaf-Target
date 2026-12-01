@@ -447,6 +447,8 @@ pub fn mux_video_audio(
         video.display().to_string(),
         "-i".into(),
         opus.display().to_string(),
+        "-fflags".into(),
+        "+bitexact".into(),
         "-map".into(),
         "0:v:0".into(),
         "-map".into(),
