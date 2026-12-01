@@ -314,6 +314,8 @@ pub struct App {
     tx: Sender<Ev>,
     /// 是否显示「编码器说明」窗口
     show_docs: bool,
+    /// 点了「↓ 底部」后下一帧滚到最新日志
+    log_scroll_bottom: bool,
     /// 启动时恢复的偏好：编码器/模型列表是异步检测出来的，检测完成后按名字匹配
     pending_codec: Option<String>,
     pending_model: Option<String>,
@@ -677,6 +679,7 @@ impl App {
             encode_status: None,
             rx,
             show_docs: false,
+            log_scroll_bottom: false,
             pending_codec,
             pending_model,
             pending_preset,
@@ -1336,7 +1339,13 @@ impl App {
                     &ffmpeg, &c, v_kbps, kbps, target, &out, &logger, &progress,
                 )
             } else if mux_back {
-                crate::audio::encode_video_audio(&ffmpeg, &input, kbps, &out, "画面原样 copy，音轨 opus")
+                let tx_log = tx.clone();
+                let log = move |s: &str| {
+                    let _ = tx_log.send(Ev::Log(s.to_string()));
+                };
+                crate::audio::encode_video_audio(
+                    &ffmpeg, &input, kbps, &out, "画面原样 copy，音轨 opus", &log,
+                )
             } else {
                 crate::audio::encode_opus(&ffmpeg, &input, kbps, &out)
             };
@@ -2526,7 +2535,18 @@ impl eframe::App for App {
             }
 
             ui.separator();
-            ui.label("日志");
+            ui.horizontal(|ui| {
+                ui.label("日志");
+                if ui
+                    .button("↓ 底部")
+                    .on_hover_text("滚动到最新一条日志")
+                    .clicked()
+                {
+                    self.log_scroll_bottom = true;
+                }
+            });
+            let mut do_scroll = self.log_scroll_bottom;
+            self.log_scroll_bottom = false;
             egui::ScrollArea::vertical()
                 .max_height(180.0)
                 .stick_to_bottom(true)
@@ -2534,6 +2554,9 @@ impl eframe::App for App {
                 .show(ui, |ui| {
                     for line in &self.log {
                         ui.monospace(line);
+                    }
+                    if do_scroll {
+                        ui.scroll_to_cursor(Some(egui::Align::Max));
                     }
                 });
             });

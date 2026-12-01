@@ -471,6 +471,7 @@ pub fn encode_video_audio(
     kbps: u32,
     output: &Path,
     video_note: &str,
+    log: &dyn Fn(&str),
 ) -> Result<()> {
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
@@ -481,12 +482,12 @@ pub fn encode_video_audio(
     encode_opus_file(ffmpeg, video, kbps, &opus)?;
     mux_video_audio(ffmpeg, video, &opus, output)?;
     let size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
-    println!(
+    log(&format!(
         "视频输出: {}（{:.1} MB，{}）",
         output.display(),
         size as f64 / 1024.0 / 1024.0,
         video_note
-    );
+    ));
     Ok(())
 }
 
@@ -512,7 +513,7 @@ pub fn process_video(
     }
     match target {
         AudioTarget::Audio => {
-            encode_video_audio(ffmpeg, &cfg.input, a_kbps, out, "画面原样 copy，音轨 opus")
+            encode_video_audio(ffmpeg, &cfg.input, a_kbps, out, "画面原样 copy，音轨 opus", log)
         }
         AudioTarget::Video => crate::encode_full(cfg, v_kbps, out, log, progress),
         AudioTarget::Both => {
@@ -521,7 +522,7 @@ pub fn process_video(
             log("步骤 1/2：重编画面（音轨暂时原样 copy）");
             crate::encode_full(cfg, v_kbps, &mid, log, progress)?;
             log("步骤 2/2：音轨换成 opus，画面 stream copy");
-            encode_video_audio(ffmpeg, &mid, a_kbps, out, "画面已重编码，音轨 opus")?;
+            encode_video_audio(ffmpeg, &mid, a_kbps, out, "画面已重编码，音轨 opus", log)?;
             Ok(())
         }
     }

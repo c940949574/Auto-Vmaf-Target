@@ -1,3 +1,6 @@
+// 隐藏 GUI 的控制台窗口：所有输出改走 GUI 日志区，不再弹 CMD。
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 //! Windows 桌面 GUI 入口。完整 GUI 逻辑在 core lib 的 gui_app 模块，Android 共用。
 use autovmaftarget::gui_app::App;
 use eframe::egui;

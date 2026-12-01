@@ -50,8 +50,8 @@ jobs:
           if-no-files-found: error
 
   release:
-    if: startsWith(github.ref, 'refs/tags/v')
     needs: build
+    if: github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: windows-latest
     permissions:
       contents: write
@@ -59,8 +59,45 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           name: AutoVmafTarget-win64
+      - name: Decide release tag
+        id: tag
+        shell: pwsh
+        run: |
+          $ref = '${{ github.ref }}'
+          if ($ref -like 'refs/tags/v*') {
+            echo "name=${{ github.ref_name }}" >> $env:GITHUB_OUTPUT
+            echo "prerelease=false" >> $env:GITHUB_OUTPUT
+          } else {
+            # 北京时间（runner 是 UTC），同一天多次 push 会更新同一个 release
+            $day = (Get-Date).ToUniversalTime().AddHours(8).ToString('yyyy-MM-dd')
+            echo "name=dev-$day" >> $env:GITHUB_OUTPUT
+            echo "prerelease=true" >> $env:GITHUB_OUTPUT
+          }
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          prerelease: ${{ steps.tag.outputs.prerelease == 'true' }}
           files: |
             AutoVmafTarget.exe
             AutoVmafTargetGui.exe
+      # dev 预览版只留最新一个：删旧的 dev-* release 及其 tag，正式版 v* 不动
+      - name: Prune old dev releases
+        if: steps.tag.outputs.prerelease == 'true'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const keep = '${{ steps.tag.outputs.name }}';
+            const { owner, repo } = context.repo;
+            const releases = await github.paginate(github.rest.repos.listReleases, {
+              owner, repo, per_page: 100,
+            });
+            for (const r of releases) {
+              if (!r.tag_name.startsWith('dev-') || r.tag_name === keep) continue;
+              core.info(`deleting old dev release ${r.tag_name}`);
+              await github.rest.repos.deleteRelease({ owner, repo, release_id: r.id });
+              try {
+                await github.rest.git.deleteRef({ owner, repo, ref: `tags/${r.tag_name}` });
+              } catch (e) {
+                core.warning(`could not delete tag ${r.tag_name}: ${e.message}`);
+              }
+            }
