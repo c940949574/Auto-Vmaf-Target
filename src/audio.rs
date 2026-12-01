@@ -289,8 +289,8 @@ pub fn default_output(input: &Path, kbps: u32) -> PathBuf {
     out
 }
 
-/// 编码 opus
-pub fn encode_opus(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Result<()> {
+/// 编码 opus，不由这个函数打印路径（封装路径里的临时音轨会产生误导输出）
+fn encode_opus_file(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Result<()> {
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
     }
@@ -318,6 +318,12 @@ pub fn encode_opus(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Res
     if !status.success() {
         bail!("opus 编码失败");
     }
+    Ok(())
+}
+
+/// 编码 opus 并打印成品路径（独立音轨输出时用）
+pub fn encode_opus(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Result<()> {
+    encode_opus_file(ffmpeg, input, kbps, output)?;
     let size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     println!(
         "输出: {}（{:.1} KB）",
@@ -453,20 +459,27 @@ pub fn mux_video_audio(ffmpeg: &Path, video: &Path, opus: &Path, output: &Path) 
 ///
 /// 分析阶段的 `analyze_file` 已能直接从视频取音轨（内部用了 `-vn`），
 /// 所以这个函数只负责压缩+封装两步。
-pub fn encode_video_audio(ffmpeg: &Path, video: &Path, kbps: u32, output: &Path) -> Result<()> {
+pub fn encode_video_audio(
+    ffmpeg: &Path,
+    video: &Path,
+    kbps: u32,
+    output: &Path,
+    video_note: &str,
+) -> Result<()> {
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
     }
     let td = tempfile::TempDir::new().context("创建临时目录失败")?;
     let opus = td.path().join("audio.opus");
-    // encode_opus 内已加 -vn/-sn/-dn，从视频输入时只取音轨
-    encode_opus(ffmpeg, video, kbps, &opus)?;
+    // 静音版：这是封装用的临时音轨，不该打印成「输出」
+    encode_opus_file(ffmpeg, video, kbps, &opus)?;
     mux_video_audio(ffmpeg, video, &opus, output)?;
     let size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     println!(
-        "视频输出: {}（{:.1} MB，画面未重编码）",
+        "视频输出: {}（{:.1} MB，{}）",
         output.display(),
-        size as f64 / 1024.0 / 1024.0
+        size as f64 / 1024.0 / 1024.0,
+        video_note
     );
     Ok(())
 }
@@ -492,7 +505,9 @@ pub fn process_video(
         bail!("压画面需要指定视频码率（--video-kbps），0 表示未设置");
     }
     match target {
-        AudioTarget::Audio => encode_video_audio(ffmpeg, &cfg.input, a_kbps, out),
+        AudioTarget::Audio => {
+            encode_video_audio(ffmpeg, &cfg.input, a_kbps, out, "画面未重编码")
+        }
         AudioTarget::Video => crate::encode_full(cfg, v_kbps, out, log, progress),
         AudioTarget::Both => {
             let td = tempfile::TempDir::new().context("创建临时目录失败")?;
@@ -500,7 +515,7 @@ pub fn process_video(
             log("步骤 1/2：重编画面（音轨暂时原样 copy）");
             crate::encode_full(cfg, v_kbps, &mid, log, progress)?;
             log("步骤 2/2：音轨换成 opus，画面 stream copy");
-            encode_video_audio(ffmpeg, &mid, a_kbps, out)?;
+            encode_video_audio(ffmpeg, &mid, a_kbps, out, "画面已重编码（第一步）")?;
             Ok(())
         }
     }

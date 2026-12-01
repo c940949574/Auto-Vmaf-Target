@@ -406,6 +406,15 @@ fn main() -> Result<()> {
                 }
             },
         )?;
+        let (v_actual, a_actual) = autovmaftarget::probe_av_kbps(&ffprobe, &out);
+        let show = |v: Option<u32>| v.map(|k| format!("{k} kbps")).unwrap_or_else(|| "未知".into());
+        println!(
+            "成品实际码率：画面 {} / 音轨 {}（目标：画面 {} kbps / 音轨 {} kbps）",
+            show(v_actual),
+            show(a_actual),
+            v_kbps,
+            rec.kbps
+        );
         return Ok(());
     }
 

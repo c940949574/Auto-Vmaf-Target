@@ -1482,6 +1482,32 @@ pub fn default_full_output(src: &Path, codec: &str, kbps: u32) -> PathBuf {
     default_full_output_in(dir, src, codec, kbps)
 }
 
+/// 读成品的视频流 / 音频流实际码率（kbps）。流里没有 bit_rate 时返回 None。
+pub fn probe_av_kbps(ffprobe: &Path, path: &Path) -> (Option<u32>, Option<u32>) {
+    let rate = |sel: &str| -> Option<u32> {
+        let out = Command::new(ffprobe)
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                sel,
+                "-show_entries",
+                "stream=bit_rate",
+                "-of",
+                "csv=p=0",
+            ])
+            .arg(path)
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .filter_map(|s| s.trim().parse::<u64>().ok())
+            .next()
+            .map(|b| (b / 1000) as u32)
+    };
+    (rate("v:0"), rate("a:0"))
+}
+
 /// 从输出文件名读回目标码率，供全片测量复用。
 /// 新格式 `<短码>-<码率>[_OP<a>][-n]`；兼容旧格式 `<编码器>_<码率>k[-n]`。
 /// 末尾的重名序号 `-2` 用「至少 25 kbps」过滤掉，不会被误读成码率。

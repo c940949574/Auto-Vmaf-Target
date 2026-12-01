@@ -1173,7 +1173,7 @@ impl App {
                     &ffmpeg, &c, v_kbps, kbps, target, &out, &logger, &progress,
                 )
             } else if mux_back {
-                crate::audio::encode_video_audio(&ffmpeg, &input, kbps, &out)
+                crate::audio::encode_video_audio(&ffmpeg, &input, kbps, &out, "画面未重编码")
             } else {
                 crate::audio::encode_opus(&ffmpeg, &input, kbps, &out)
             };
@@ -1283,7 +1283,17 @@ impl App {
                 Ev::AudioEncoded(out) => {
                     self.audio_busy = false;
                     self.encode_status = None;
-                    self.log.push(format!("音频压缩完成 -> {}", out.display()));
+                    let (v_actual, a_actual) = crate::probe_av_kbps(&self.ffprobe_path, &out);
+                    let show = |v: Option<u32>| {
+                        v.map(|k| format!("{k} kbps"))
+                            .unwrap_or_else(|| "未知".into())
+                    };
+                    self.log.push(format!(
+                        "压缩完成 -> {}｜成品实际码率：画面 {} / 音轨 {}",
+                        out.display(),
+                        show(v_actual),
+                        show(a_actual)
+                    ));
                     self.full_out = Some(out);
                     // 纯音频输入没有原片画面，量不了 VMAF/PSNR
                     if self.auto_measure && self.video.is_some() {
@@ -1346,7 +1356,17 @@ impl App {
                 Ev::FullEncoded(out) => {
                     self.full_encoding = false;
                     self.encode_status = None;
-                    self.log.push(format!("全片压缩完成 -> {}", out.display()));
+                    let (v_actual, a_actual) = crate::probe_av_kbps(&self.ffprobe_path, &out);
+                    let show = |v: Option<u32>| {
+                        v.map(|k| format!("{k} kbps"))
+                            .unwrap_or_else(|| "未知".into())
+                    };
+                    self.log.push(format!(
+                        "全片压缩完成 -> {}｜成品实际码率：画面 {} / 音轨 {}",
+                        out.display(),
+                        show(v_actual),
+                        show(a_actual)
+                    ));
                     self.full_out = Some(out);
                     if self.auto_measure {
                         self.start_full_measure();
