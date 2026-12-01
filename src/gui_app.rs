@@ -539,6 +539,23 @@ mod platform {
         super::android_files_dir()
     }
 
+    /// 显式保存的偏好文件路径。eframe storage 只在退出时写，这里给「保存设置」按钮即时落盘。
+    #[cfg(not(target_os = "android"))]
+    pub fn prefs_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("LOCALAPPDATA").map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("AutoVmafTarget").join("prefs.json")
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn prefs_path() -> PathBuf {
+        super::android_files_dir()
+            .unwrap_or_else(|| PathBuf::from("/sdcard"))
+            .join("prefs.json")
+    }
+
     /// 默认输出目录：Android 上用 app 私有目录。
     #[cfg(not(target_os = "android"))]
     pub fn default_output_dir(src: &Path) -> PathBuf {
@@ -572,10 +589,12 @@ impl App {
             logo,
             egui::TextureOptions::LINEAR,
         ));
-        let prefs: GuiPrefs = cc
-            .storage
-            .and_then(|s| s.get_string(PREFS_KEY))
-            .and_then(|s| serde_json::from_str::<GuiPrefs>(&s).ok())
+        // 优先读显式保存的文件（「保存设置」按钮即时写），其次 eframe storage（退出时写）
+        let explicit = std::fs::read_to_string(platform::prefs_path()).ok();
+        let raw = explicit.or_else(|| cc.storage.and_then(|s| s.get_string(PREFS_KEY)));
+        let prefs: GuiPrefs = raw
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<GuiPrefs>(s).ok())
             .unwrap_or_default()
             .sanitized();
         let pending_codec = (!prefs.codec.is_empty()).then(|| prefs.codec.clone());
@@ -681,6 +700,20 @@ impl App {
     }
 
     /// 恢复默认设置：清掉偏好影响，避免坏值卡住（下次启动也保持默认）
+    /// 立即把当前设置写到显式偏好文件（供「保存设置」按钮调用）
+    fn save_now(&mut self) {
+        let path = platform::prefs_path();
+        match serde_json::to_string_pretty(&GuiPrefs::from_app(self)) {
+            Ok(json) => match std::fs::create_dir_all(path.parent().unwrap_or(Path::new(".")))
+                .and_then(|_| std::fs::write(&path, json))
+            {
+                Ok(()) => self.log.push(format!("设置已保存：{}", path.display())),
+                Err(e) => self.log.push(format!("保存设置失败：{e}")),
+            },
+            Err(e) => self.log.push(format!("序列化设置失败：{e}")),
+        }
+    }
+
     fn restore_defaults(&mut self) {
         let p = GuiPrefs::default();
         self.threshold = p.threshold;
@@ -1554,8 +1587,17 @@ impl App {
 
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if let Ok(s) = serde_json::to_string(&GuiPrefs::from_app(self)) {
+        let prefs = GuiPrefs::from_app(self);
+        if let Ok(s) = serde_json::to_string(&prefs) {
             storage.set_string(PREFS_KEY, s);
+        }
+        // 同步写显式文件，保证退出时的改动下次也能读到（显式文件优先）
+        if let Ok(s) = serde_json::to_string_pretty(&prefs) {
+            let path = platform::prefs_path();
+            if let Some(dir) = path.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&path, s);
         }
     }
 
@@ -1952,6 +1994,13 @@ impl eframe::App for App {
             });
 
             egui::CollapsingHeader::new("高级参数").show(ui, |ui| {
+                if ui
+                    .button("保存设置")
+                    .on_hover_text("立即把当前设置写到本地文件，不必关闭窗口")
+                    .clicked()
+                {
+                    self.save_now();
+                }
                 if ui
                     .button("恢复默认设置")
                     .on_hover_text("把所有设置恢复为初始默认值；下次启动也保持默认")
