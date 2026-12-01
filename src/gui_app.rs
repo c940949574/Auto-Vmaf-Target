@@ -46,6 +46,201 @@ pub enum Ev {
     Error(String),
 }
 
+/// 只存用户可改的设置；运行时状态（纹理、通道、进度、结果、临时成品）不进存储。
+const PREFS_KEY: &str = "autovmaf_target_prefs";
+
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
+struct GuiPrefs {
+    codec: String,
+    model: String,
+    threshold: f64,
+    ssim_threshold: f64,
+    target: String,
+    preset: String,
+    tune: String,
+    clip_skip: u32,
+    clip: f64,
+    at_text: String,
+    use_center: bool,
+    random_clips: usize,
+    seed: u64,
+    max_iter: usize,
+    parallel: usize,
+    m_xpsnr: bool,
+    m_psnr: bool,
+    m_ssim: bool,
+    bitrate_min: u32,
+    bitrate_max: u32,
+    full_skip: u32,
+    full_keep: bool,
+    auto_full: bool,
+    auto_measure: bool,
+    full_out_dir: Option<PathBuf>,
+    audio_target: String,
+    audio_seconds: f64,
+    audio_force_kbps: u32,
+    skip_audio_eval: bool,
+    audio_manual: bool,
+    audio_video_mux: bool,
+    audio_video_kbps: u32,
+}
+
+impl Default for GuiPrefs {
+    fn default() -> Self {
+        Self {
+            codec: String::new(),
+            model: String::new(),
+            threshold: 90.0,
+            ssim_threshold: 95.0,
+            target: "vmaf".into(),
+            preset: String::new(),
+            tune: "hq".into(),
+            clip_skip: 1,
+            clip: 15.0,
+            at_text: "00:05:15".into(),
+            use_center: true,
+            random_clips: 0,
+            seed: 1,
+            max_iter: 7,
+            parallel: 0,
+            m_xpsnr: false,
+            m_psnr: true,
+            m_ssim: true,
+            bitrate_min: 0,
+            bitrate_max: 0,
+            full_skip: 10,
+            full_keep: true,
+            auto_full: false,
+            auto_measure: false,
+            full_out_dir: None,
+            audio_target: "both".into(),
+            audio_seconds: 30.0,
+            audio_force_kbps: 75,
+            skip_audio_eval: false,
+            audio_manual: false,
+            audio_video_mux: true,
+            audio_video_kbps: 0,
+        }
+    }
+}
+
+impl GuiPrefs {
+    fn from_app(app: &App) -> Self {
+        Self {
+            codec: app
+                .encoders
+                .get(app.enc_idx)
+                .map(|e| e.name.clone())
+                .unwrap_or_default(),
+            model: app
+                .models
+                .get(app.model_idx)
+                .map(|m| m.name.clone())
+                .unwrap_or_default(),
+            threshold: app.threshold,
+            ssim_threshold: app.ssim_threshold,
+            target: target_key(app.target).into(),
+            preset: app.preset.clone(),
+            tune: app.tune.clone(),
+            clip_skip: app.clip_skip,
+            clip: app.clip,
+            at_text: app.at_text.clone(),
+            use_center: app.use_center,
+            random_clips: app.random_clips,
+            seed: app.seed,
+            max_iter: app.max_iter,
+            parallel: app.parallel,
+            m_xpsnr: app.m_xpsnr,
+            m_psnr: app.m_psnr,
+            m_ssim: app.m_ssim,
+            bitrate_min: app.bitrate_min,
+            bitrate_max: app.bitrate_max,
+            full_skip: app.full_skip,
+            full_keep: app.full_keep,
+            auto_full: app.auto_full,
+            auto_measure: app.auto_measure,
+            full_out_dir: app.full_out_dir.clone(),
+            audio_target: audio_target_key(app.audio_target).into(),
+            audio_seconds: app.audio_seconds,
+            audio_force_kbps: app.audio_force_kbps,
+            skip_audio_eval: app.skip_audio_eval,
+            audio_manual: app.audio_manual,
+            audio_video_mux: app.audio_video_mux,
+            audio_video_kbps: app.audio_video_kbps,
+        }
+    }
+}
+
+impl GuiPrefs {
+    /// 设置文件里手工改出的坏值不能直接进 UI / ffmpeg 参数。
+    fn sanitized(mut self) -> Self {
+        if !self.threshold.is_finite() {
+            self.threshold = 90.0;
+        }
+        if !self.ssim_threshold.is_finite() {
+            self.ssim_threshold = 95.0;
+        }
+        if !self.clip.is_finite() {
+            self.clip = 15.0;
+        }
+        if !self.audio_seconds.is_finite() {
+            self.audio_seconds = 30.0;
+        }
+        self.threshold = self.threshold.clamp(50.0, 100.0);
+        self.ssim_threshold = self.ssim_threshold.clamp(50.0, 100.0);
+        self.clip = self.clip.clamp(2.0, 60.0);
+        self.clip_skip = self.clip_skip.clamp(1, 60);
+        self.max_iter = self.max_iter.clamp(1, 30);
+        self.full_skip = self.full_skip.clamp(1, 60);
+        self.random_clips = self.random_clips.min(100);
+        self.audio_seconds = self.audio_seconds.clamp(5.0, 120.0);
+        if self.audio_force_kbps == 0 {
+            self.audio_force_kbps = 75;
+        }
+        if self.at_text.trim().is_empty() {
+            self.at_text = "00:05:15".into();
+        }
+        if self.tune.trim().is_empty() {
+            self.tune = "hq".into();
+        }
+        self
+    }
+}
+
+fn target_key(t: TargetMetric) -> &'static str {
+    match t {
+        TargetMetric::Vmaf => "vmaf",
+        TargetMetric::Ssim => "ssim",
+        TargetMetric::Both => "both",
+    }
+}
+
+fn parse_target_key(s: &str) -> TargetMetric {
+    match s {
+        "ssim" => TargetMetric::Ssim,
+        "both" => TargetMetric::Both,
+        _ => TargetMetric::Vmaf,
+    }
+}
+
+fn audio_target_key(t: crate::audio::AudioTarget) -> &'static str {
+    use crate::audio::AudioTarget;
+    match t {
+        AudioTarget::Audio => "audio",
+        AudioTarget::Video => "video",
+        AudioTarget::Both => "both",
+    }
+}
+
+fn parse_audio_target_key(s: &str) -> crate::audio::AudioTarget {
+    use crate::audio::AudioTarget;
+    match s {
+        "audio" => AudioTarget::Audio,
+        "video" => AudioTarget::Video,
+        _ => AudioTarget::Both,
+    }
+}
+
 pub struct App {
     /// 顶部 logo 的原始 RGBA 纹理（直接由像素创建，不经过图片解码器）
     logo: Option<egui::TextureHandle>,
@@ -112,6 +307,10 @@ pub struct App {
     tx: Sender<Ev>,
     /// 是否显示「编码器说明」窗口
     show_docs: bool,
+    /// 启动时恢复的偏好：编码器/模型列表是异步检测出来的，检测完成后按名字匹配
+    pending_codec: Option<String>,
+    pending_model: Option<String>,
+    pending_preset: Option<String>,
     /// Android: 视频路径输入框（PC 上不使用）
     video_path_input: String,
     /// Android: 是否显示可访问视频列表
@@ -347,6 +546,15 @@ impl App {
             logo,
             egui::TextureOptions::LINEAR,
         ));
+        let prefs: GuiPrefs = cc
+            .storage
+            .and_then(|s| s.get_string(PREFS_KEY))
+            .and_then(|s| serde_json::from_str::<GuiPrefs>(&s).ok())
+            .unwrap_or_default()
+            .sanitized();
+        let pending_codec = (!prefs.codec.is_empty()).then(|| prefs.codec.clone());
+        let pending_model = (!prefs.model.is_empty()).then(|| prefs.model.clone());
+        let pending_preset = (!prefs.preset.is_empty()).then(|| prefs.preset.clone());
         let (tx, rx) = channel();
         let tx2 = tx.clone();
         std::thread::spawn(move || match platform::ffmpeg_paths() {
@@ -384,37 +592,36 @@ impl App {
             meta: None,
             enc_idx: 0,
             model_idx: 0,
-            threshold: 90.0,
-            ssim_threshold: 95.0,
-            target: TargetMetric::Vmaf,
-            clip_skip: 1,
-            clip: 15.0,
-            at_text: "00:05:15".to_string(),
-            use_center: true,
-            random_clips: 0,
-            seed: 1,
-            preset: String::new(),
-            tune: "hq".to_string(),
-            max_iter: 7,
-            parallel: 0,
-            // SSIM 便宜（同一趟解码 +5~10%）默认开；XPSNR 要拆两路 +30~40%，默认关
-            m_xpsnr: false,
-            m_psnr: true,
-            m_ssim: true,
+            threshold: prefs.threshold,
+            ssim_threshold: prefs.ssim_threshold,
+            target: parse_target_key(&prefs.target),
+            clip_skip: prefs.clip_skip,
+            clip: prefs.clip,
+            at_text: prefs.at_text.clone(),
+            use_center: prefs.use_center,
+            random_clips: prefs.random_clips,
+            seed: prefs.seed,
+            preset: prefs.preset.clone(),
+            tune: prefs.tune.clone(),
+            max_iter: prefs.max_iter,
+            parallel: prefs.parallel,
+            m_xpsnr: prefs.m_xpsnr,
+            m_psnr: prefs.m_psnr,
+            m_ssim: prefs.m_ssim,
             metrics_avail: MetricSet::NONE,
-            bitrate_min: 0,
-            bitrate_max: 0,
+            bitrate_min: prefs.bitrate_min,
+            bitrate_max: prefs.bitrate_max,
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             progress: 0.0,
             log: Vec::new(),
             rows: Vec::new(),
             full_kbps: 0,
-            full_skip: 10,
-            full_out_dir: None,
-            full_keep: true,
-            auto_full: false,
-            auto_measure: false,
+            full_skip: prefs.full_skip,
+            full_out_dir: prefs.full_out_dir.clone(),
+            full_keep: prefs.full_keep,
+            auto_full: prefs.auto_full,
+            auto_measure: prefs.auto_measure,
             full_out: None,
             full_temp: None,
             full_encoding: false,
@@ -423,20 +630,77 @@ impl App {
             encode_status: None,
             rx,
             show_docs: false,
+            pending_codec,
+            pending_model,
+            pending_preset,
             video_path_input: String::new(),
             show_video_list: cfg!(target_os = "android"),
             audio_input: None,
-            audio_seconds: 30.0,
-            audio_force_kbps: 75,
-            skip_audio_eval: false,
-            audio_manual: false,
-            audio_video_mux: true,
-            audio_target: crate::audio::AudioTarget::Both,
-            audio_video_kbps: 0,
+            audio_seconds: prefs.audio_seconds,
+            audio_force_kbps: prefs.audio_force_kbps,
+            skip_audio_eval: prefs.skip_audio_eval,
+            audio_manual: prefs.audio_manual,
+            audio_video_mux: prefs.audio_video_mux,
+            audio_target: parse_audio_target_key(&prefs.audio_target),
+            audio_video_kbps: prefs.audio_video_kbps,
             audio_rec: None,
             audio_busy: false,
             tx,
         }
+    }
+
+    /// 恢复默认设置：清掉偏好影响，避免坏值卡住（下次启动也保持默认）
+    fn restore_defaults(&mut self) {
+        let p = GuiPrefs::default();
+        self.threshold = p.threshold;
+        self.ssim_threshold = p.ssim_threshold;
+        self.target = TargetMetric::Vmaf;
+        self.clip_skip = p.clip_skip;
+        self.clip = p.clip;
+        self.at_text = p.at_text;
+        self.use_center = p.use_center;
+        self.random_clips = p.random_clips;
+        self.seed = p.seed;
+        self.preset = String::new();
+        self.tune = p.tune;
+        self.max_iter = p.max_iter;
+        self.parallel = p.parallel;
+        self.m_xpsnr = p.m_xpsnr;
+        self.m_psnr = p.m_psnr;
+        self.m_ssim = p.m_ssim;
+        self.bitrate_min = p.bitrate_min;
+        self.bitrate_max = p.bitrate_max;
+        self.full_skip = p.full_skip;
+        self.full_keep = p.full_keep;
+        self.auto_full = p.auto_full;
+        self.auto_measure = p.auto_measure;
+        self.full_out_dir = None;
+        self.audio_seconds = p.audio_seconds;
+        self.audio_force_kbps = p.audio_force_kbps;
+        self.skip_audio_eval = p.skip_audio_eval;
+        self.audio_manual = p.audio_manual;
+        self.audio_video_mux = p.audio_video_mux;
+        self.audio_target = parse_audio_target_key(&p.audio_target);
+        self.audio_video_kbps = p.audio_video_kbps;
+        if let Some(i) = self
+            .encoders
+            .iter()
+            .position(|e| e.usable && e.name == "av1_nvenc")
+        {
+            self.enc_idx = i;
+            self.preset = default_preset(&self.encoders[i].name).to_string();
+        }
+        if let Some(i) = self
+            .models
+            .iter()
+            .position(|m| m.usable && m.name == "vmaf_v1.0.16_3d0h")
+        {
+            self.model_idx = i;
+        }
+        self.pending_codec = None;
+        self.pending_model = None;
+        self.pending_preset = None;
+        self.log.push("已恢复默认设置（退出后也会记住）".into());
     }
 
     fn pick_video(&mut self) {
@@ -980,6 +1244,28 @@ impl App {
                         .position(|m| m.usable && m.name == "vmaf_v1.0.16_3d0h")
                         .or_else(|| self.models.iter().position(|m| m.usable))
                         .unwrap_or(0);
+                    // 恢复上次设置：列表异步检测完成后才按名字匹配索引
+                    if let Some(name) = self.pending_codec.take() {
+                        if let Some(i) = self
+                            .encoders
+                            .iter()
+                            .position(|e| e.usable && e.name == name)
+                        {
+                            self.enc_idx = i;
+                            if let Some(p) = self.pending_preset.take() {
+                                self.preset = p;
+                            }
+                        }
+                    }
+                    if let Some(name) = self.pending_model.take() {
+                        if let Some(i) = self
+                            .models
+                            .iter()
+                            .position(|m| m.usable && m.name == name)
+                        {
+                            self.model_idx = i;
+                        }
+                    }
                     self.detecting = false;
                     self.log.push(format!(
                         "检测完成：{} 个编码器（{} 个可用），{} 个 VMAF 模型（{} 可用）",
@@ -1034,14 +1320,24 @@ impl App {
                     } else {
                         self.progress = 1.0;
                     }
-                    // 达标后自动压全片：勾了就紧接着跑，不用再点按钮
+                    // 达标后自动压全片：按当前处理目标分派，别把音轨留在原样 copy
                     if self.auto_full && !cancelled {
-                        if global_recommendation(&self.rows).is_some() {
+                        if let Some(best) = global_recommendation(&self.rows) {
+                            self.full_kbps = best;
+                            // 音频路径的画面码率是独立字段，自动压制时同步为搜索建议值
+                            if self.audio_target != crate::audio::AudioTarget::Video {
+                                self.audio_video_kbps = best;
+                            }
                             self.log.push(format!(
-                                "自动全片压缩：使用建议码率 {} kbps",
-                                self.full_kbps
+                                "自动全片压缩（{}）：使用建议码率 {} kbps",
+                                self.audio_target.label(),
+                                best
                             ));
-                            self.start_full_encode();
+                            if self.audio_target == crate::audio::AudioTarget::Video {
+                                self.start_full_encode();
+                            } else {
+                                self.start_audio_encode();
+                            }
                         } else {
                             self.log.push("没有达标片段，跳过自动全片压缩".into());
                         }
@@ -1078,6 +1374,12 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if let Ok(s) = serde_json::to_string(&GuiPrefs::from_app(self)) {
+            storage.set_string(PREFS_KEY, s);
+        }
+    }
+
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
         if self.detecting || self.running || self.full_encoding || self.full_measuring {
@@ -1347,6 +1649,11 @@ impl eframe::App for App {
                         egui::DragValue::new(&mut self.threshold)
                             .range(50.0..=100.0)
                             .speed(0.1),
+                    )
+                    .on_hover_text(
+                        "VMAF：0–100 感知质量分，越高越接近原片。\
+                         93 通常被评价为「透明」——与原片难辨；95 基本无损。\
+                         追求观感无差别用 93–95；默认 90 是成本与观感的折中。",
                     );
                 }
                 if self.target.needs_ssim() {
@@ -1356,7 +1663,11 @@ impl eframe::App for App {
                             .range(50.0..=100.0)
                             .speed(0.1),
                     )
-                    .on_hover_text("0.9500 记作 95；默认 95");
+                    .on_hover_text(
+                        "SSIM：结构相似度，界面按 ×100 显示（0.9700 记作 97）。\
+                         不建议低于 96；97–98 一般无感。\
+                         它比 VMAF 更线性，短片段上更稳；默认 95 是保守值，追求无感建议 97–98。",
+                    );
                 }
                 ui.label(
                     egui::RichText::new(self.target.threshold_hint())
@@ -1364,6 +1675,13 @@ impl eframe::App for App {
                         .weak(),
                 );
             });
+            ui.label(
+                egui::RichText::new(
+                    "阈值越大越严格、要求码率越高。VMAF 93≈透明、95≈基本无损；SSIM ≥96 起步，97–98 一般无感。悬停数值看详情。",
+                )
+                .small()
+                .weak(),
+            );
 
             ui.horizontal(|ui| {
                 ui.label("模型");
@@ -1433,6 +1751,13 @@ impl eframe::App for App {
             });
 
             egui::CollapsingHeader::new("高级参数").show(ui, |ui| {
+                if ui
+                    .button("恢复默认设置")
+                    .on_hover_text("把所有设置恢复为初始默认值；下次启动也保持默认")
+                    .clicked()
+                {
+                    self.restore_defaults();
+                }
                 ui.horizontal(|ui| {
                     ui.label("片段长度(s)");
                     ui.add(
