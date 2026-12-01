@@ -294,6 +294,10 @@ pub struct App {
     auto_full: bool,
     /// 全片压缩完成后自动对成品做全片测量
     auto_measure: bool,
+    /// 批处理队列（多选文件 / 文件夹扫描），第一个正在处理
+    queue: Vec<PathBuf>,
+    /// 已完成的批处理结果（文件名 + 行），供汇总 CSV
+    batch_rows: Vec<(String, Vec<Row>)>,
     /// 最近一次压缩成品路径（不保留时指向临时目录里的文件）
     full_out: Option<PathBuf>,
     /// 不保留时的临时目录，按住以便测量阶段还能读到文件
@@ -485,6 +489,37 @@ mod platform {
         None // Android 走 GUI 里的路径输入框
     }
 
+    /// 多选视频文件（批处理入口）
+    #[cfg(not(target_os = "android"))]
+    pub fn pick_video_files() -> Vec<PathBuf> {
+        rfd::FileDialog::new()
+            .add_filter(
+                "视频 / 音频",
+                &[
+                    "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg",
+                    "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus",
+                ],
+            )
+            .pick_files()
+            .unwrap_or_default()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn pick_video_files() -> Vec<PathBuf> {
+        Vec::new()
+    }
+
+    /// 选文件夹并扫描其中的视频文件（批处理入口）
+    #[cfg(not(target_os = "android"))]
+    pub fn pick_video_folder() -> Option<PathBuf> {
+        rfd::FileDialog::new().pick_folder()
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn pick_video_folder() -> Option<PathBuf> {
+        None
+    }
+
     /// CSV 保存路径。Android 上直接写到 app 私有目录。
     #[cfg(not(target_os = "android"))]
     pub fn csv_path() -> Option<PathBuf> {
@@ -622,6 +657,8 @@ impl App {
             full_keep: prefs.full_keep,
             auto_full: prefs.auto_full,
             auto_measure: prefs.auto_measure,
+            queue: Vec::new(),
+            batch_rows: Vec::new(),
             full_out: None,
             full_temp: None,
             full_encoding: false,
@@ -725,6 +762,90 @@ impl App {
         let Some(p) = picked else {
             return;
         };
+        self.queue.clear();
+        self.batch_rows.clear();
+        self.load_first(&p);
+    }
+
+    /// 多选文件：直接作为批处理队列
+    fn pick_queue_files(&mut self) {
+        if self.detecting || self.ffprobe_path.as_os_str().is_empty() {
+            self.log.push("ffmpeg 仍在检测中，请稍后再选".into());
+            return;
+        }
+        let files = platform::pick_video_files();
+        if files.is_empty() {
+            return;
+        }
+        self.start_queue(files);
+    }
+
+    /// 选文件夹：扫描其中的视频/音频文件（不递归）作为队列
+    fn pick_queue_folder(&mut self) {
+        if self.detecting || self.ffprobe_path.as_os_str().is_empty() {
+            self.log.push("ffmpeg 仍在检测中，请稍后再选".into());
+            return;
+        }
+        let Some(dir) = platform::pick_video_folder() else {
+            return;
+        };
+        let exts = [
+            "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg",
+            "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus",
+        ];
+        let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd
+                .filter_map(|e| e.ok().map(|e| e.path()))
+                .filter(|p| {
+                    p.extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| exts.contains(&e.to_ascii_lowercase().as_str()))
+                        .unwrap_or(false)
+                })
+                .collect(),
+            Err(e) => {
+                self.log.push(format!("无法读取文件夹：{e}"));
+                return;
+            }
+        };
+        files.sort();
+        if files.is_empty() {
+            self.log.push(format!("文件夹里没有可处理的视频/音频：{}", dir.display()));
+            return;
+        }
+        self.start_queue(files);
+    }
+
+    fn start_queue(&mut self, mut files: Vec<PathBuf>) {
+        files.sort();
+        files.dedup();
+        self.batch_rows.clear();
+        self.log.clear();
+        self.log.push(format!("批处理队列：{} 个文件", files.len()));
+        let first = files.remove(0);
+        self.queue = files;
+        self.load_first(&first);
+    }
+
+    /// 队列推进：搜索完成后自动载入下一个并开跑
+    fn advance_queue(&mut self) -> bool {
+        if self.queue.is_empty() {
+            return false;
+        }
+        let next = self.queue.remove(0);
+        let remain = self.queue.len();
+        self.log.push(format!(
+            "批处理：载入下一个（剩余 {remain} 个）：{}",
+            next.display()
+        ));
+        self.load_first(&next);
+        self.start();
+        true
+    }
+
+    /// 载入队列的第一个文件；probe 失败时按纯音频处理
+    fn load_first(&mut self, p: &Path) {
+        let p = p.to_path_buf();
         match probe_video(&self.ffprobe_path, &p) {
             Ok(m) => {
                 let rec = recommend_model(m.width, m.height, m.fps);
@@ -986,7 +1107,7 @@ impl App {
     }
 
     fn export_csv(&mut self) {
-        if self.rows.is_empty() {
+        if self.rows.is_empty() && self.batch_rows.is_empty() {
             self.log.push("没有结果可导出".into());
             return;
         }
@@ -994,11 +1115,25 @@ impl App {
             self.log.push("无法确定 CSV 保存位置".into());
             return;
         };
+        let batch = self.batch_rows.clone();
+        let rows = self.rows.clone();
         let write = || -> std::io::Result<()> {
             let mut f = File::create(&p)?;
-            writeln!(f, "{}", Row::csv_header())?;
-            for r in &self.rows {
-                writeln!(f, "{}", r.to_csv_line())?;
+            if batch.is_empty() {
+                writeln!(f, "{}", Row::csv_header())?;
+            } else {
+                writeln!(f, "file,{}", Row::csv_header())?;
+            }
+            if batch.is_empty() {
+                for r in &rows {
+                    writeln!(f, "{}", r.to_csv_line())?;
+                }
+            } else {
+                for (name, rs) in &batch {
+                    for r in rs {
+                        writeln!(f, "{name},{}", r.to_csv_line())?;
+                    }
+                }
             }
             Ok(())
         };
@@ -1298,6 +1433,8 @@ impl App {
                     // 纯音频输入没有原片画面，量不了 VMAF/PSNR
                     if self.auto_measure && self.video.is_some() {
                         self.start_full_measure();
+                    } else if self.auto_full {
+                        self.advance_queue();
                     }
                 }
                 Ev::Log(s) => self.log.push(s),
@@ -1321,6 +1458,11 @@ impl App {
                     self.meta = Some(meta);
                     self.rows = rows;
                     self.running = false;
+                    // 批处理：记录本文件结果，队列未空且没在自动压缩时推进下一个
+                    if let Some(name) = self.video.as_ref().and_then(|p| p.file_name()) {
+                        self.batch_rows
+                            .push((name.to_string_lossy().into_owned(), self.rows.clone()));
+                    }
                     // 整片压缩的默认码率跟着建议值走，用户可以再改
                     if let Some(best) = global_recommendation(&self.rows) {
                         self.full_kbps = best;
@@ -1351,6 +1493,9 @@ impl App {
                         } else {
                             self.log.push("没有达标片段，跳过自动全片压缩".into());
                         }
+                    } else if !cancelled {
+                        // 未勾自动压缩：搜完就推进队列的下一个
+                        self.advance_queue();
                     }
                 }
                 Ev::FullEncoded(out) => {
@@ -1370,6 +1515,8 @@ impl App {
                     self.full_out = Some(out);
                     if self.auto_measure {
                         self.start_full_measure();
+                    } else if self.auto_full {
+                        self.advance_queue();
                     }
                 }
                 Ev::FullMeasured(report) => {
@@ -1439,6 +1586,23 @@ impl eframe::App for App {
                 {
                     self.pick_video();
                 }
+                #[cfg(not(target_os = "android"))]
+                {
+                    if ui
+                        .add_enabled(!self.detecting, egui::Button::new("多选文件…"))
+                        .on_hover_text("一次选多个文件，组成一个批处理队列")
+                        .clicked()
+                    {
+                        self.pick_queue_files();
+                    }
+                    if ui
+                        .add_enabled(!self.detecting, egui::Button::new("选择文件夹…"))
+                        .on_hover_text("扫描文件夹内的视频/音频文件（不递归），组成批处理队列")
+                        .clicked()
+                    {
+                        self.pick_queue_folder();
+                    }
+                }
                 ui.label(
                     self.video
                         .as_ref()
@@ -1446,6 +1610,17 @@ impl eframe::App for App {
                         .unwrap_or_else(|| "未选择".into()),
                 );
             });
+            if !self.queue.is_empty() || !self.batch_rows.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "批处理：已完成 {} / 待处理 {}（导出 CSV 含全部结果）",
+                        self.batch_rows.len(),
+                        self.queue.len()
+                    ))
+                    .small()
+                    .weak(),
+                );
+            }
             #[cfg(target_os = "android")]
             {
                 ui.horizontal(|ui| {

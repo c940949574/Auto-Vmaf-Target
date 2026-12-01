@@ -2034,10 +2034,10 @@ fn evaluate(
     Ok(score)
 }
 
-/// 视频过短时把片段长度缩到视频一半（下限 2s），避免默认 15s 直接越界。
+/// 片段长度超过片长时改用全片采样，避免只取一半或越界。
 pub fn effective_clip(meta: &Meta, clip: f64) -> f64 {
     if meta.duration < clip + 1.0 {
-        (meta.duration / 2.0).max(2.0)
+        meta.duration
     } else {
         clip
     }
@@ -2047,8 +2047,9 @@ pub fn effective_clip(meta: &Meta, clip: f64) -> f64 {
 /// 分层保证覆盖全片（不会全挤在开头），固定种子保证同一视频每次结果一致。
 pub fn random_starts(duration: f64, clip: f64, rc: RandomClips) -> Vec<f64> {
     let span = duration - clip;
-    if !(span > 0.0) {
-        return Vec::new();
+    // 单段超长、片长不够、段数×片长超出 → 都退化为全片单点采样
+    if !(span > 0.0) || rc.count as f64 * clip > duration {
+        return vec![0.0];
     }
     let count = rc.count.max(1);
     let seg = span / count as f64;
@@ -2466,10 +2467,19 @@ where
     let new_clip = effective_clip(&meta, cfg.clip);
     if (new_clip - cfg.clip).abs() > 1e-9 {
         log(&format!(
-            "视频仅 {:.1}s，片段长度由 {:.1}s 自动调整为 {:.1}s",
-            meta.duration, cfg.clip, new_clip
+            "片段长度超过片长，由 {:.1}s 改为全片 {:.1}s",
+            cfg.clip, new_clip
         ));
         cfg.clip = new_clip;
+    }
+    if let Some(rc) = cfg.random {
+        if rc.count as f64 * cfg.clip > meta.duration {
+            log(&format!(
+                "随机 {} 段 × {:.1}s 超过片长 {:.1}s，改用全片采样",
+                rc.count, cfg.clip, meta.duration
+            ));
+            cfg.clip = meta.duration;
+        }
     }
 
     if let Some(rc) = cfg.random {
@@ -2800,10 +2810,10 @@ mod tests {
     #[test]
     fn test_effective_clip() {
         assert_eq!(effective_clip(&test_meta(600.0, None), 15.0), 15.0);
-        // 14s 视频配 15s 片段：缩到一半
-        assert_eq!(effective_clip(&test_meta(14.0, None), 15.0), 7.0);
-        // 极短视频也不会低于 2s
-        assert_eq!(effective_clip(&test_meta(3.0, None), 15.0), 2.0);
+        // 14s 视频配 15s 片段：改用全片
+        assert_eq!(effective_clip(&test_meta(14.0, None), 15.0), 14.0);
+        // 极短视频同样用全片
+        assert_eq!(effective_clip(&test_meta(3.0, None), 15.0), 3.0);
     }
 
     #[test]
@@ -2844,8 +2854,10 @@ mod tests {
         let c = random_starts(dur, clip, RandomClips::new(6, 43));
         assert_ne!(a, c);
 
-        // 时间轴放不下片段时返回空
-        assert!(random_starts(3.0, 5.0, rc).is_empty());
+        // 单段超长 / 段数×片长超出 / 片长不够 → 全片单点采样
+        assert_eq!(random_starts(3.0, 5.0, rc), vec![0.0]);
+        assert_eq!(random_starts(58.0, 10.0, RandomClips::new(20, 42)), vec![0.0]);
+        assert_eq!(random_starts(58.0, 60.0, rc), vec![0.0]);
 
         // 计划里用 r1..rN 标签，并忽略手动起点
         let mut cfg = test_cfg();

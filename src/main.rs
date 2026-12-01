@@ -16,9 +16,13 @@ use std::time::{SystemTime, UNIX_EPOCH};
     about = "Find the minimum hardware-encoder bitrate that reaches a target VMAF"
 )]
 struct Args {
-    /// 输入视频路径
+    /// 输入视频路径（可重复；按顺序依次处理）
     #[arg(short, long)]
-    input: Option<PathBuf>,
+    input: Vec<PathBuf>,
+
+    /// 输入目录：扫描其中的视频文件加入队列（可与其他 -i 混用）
+    #[arg(long)]
+    input_dir: Option<PathBuf>,
 
     /// 打印编码器说明；不给名字则列出全部内置说明
     #[arg(long, value_name = "ENCODER", num_args = 0..=1, default_missing_value = "")]
@@ -242,10 +246,11 @@ fn main() -> Result<()> {
     }
 
     if args.audio {
-        let input = match &args.input {
-            Some(p) => p.clone(),
-            None => bail!("音频模式需要 -i/--input 指定音频文件"),
-        };
+        let input = args
+            .input
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow!("音频模式需要 -i/--input 指定音频文件"))?;
         if !input.is_file() {
             bail!("输入文件不存在: {}", input.display());
         }
@@ -418,13 +423,46 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
-    let input = match &args.input {
-        Some(p) => p.clone(),
-        None => bail!("需要 -i/--input 指定视频；只想看编码器说明可用 --doc"),
-    };
-    if !input.is_file() {
-        bail!("输入文件不存在: {}", input.display());
+    let mut inputs: Vec<PathBuf> = args.input.clone();
+    if let Some(dir) = &args.input_dir {
+        let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+            .with_context(|| format!("无法读取输入目录 {}", dir.display()))?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.extension()
+                    .and_then(|e| e.to_str())
+                    .map(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "flv" | "mp4" | "mkv" | "mov" | "ts" | "m4v" | "webm" | "avi"
+                        )
+                    })
+                    .unwrap_or(false)
+            })
+            .collect();
+        files.sort();
+        inputs.extend(files);
     }
+    inputs.dedup();
+    if inputs.is_empty() {
+        bail!("需要 -i/--input 或 --input-dir 指定视频；只想看编码器说明可用 --doc");
+    }
+    if inputs.len() > 1 {
+        println!("批处理队列：{} 个文件", inputs.len());
+    }
+    for (idx, input_path) in inputs.iter().enumerate() {
+        if inputs.len() > 1 {
+            println!(
+                "\n===== [{}/{}] {} =====",
+                idx + 1,
+                inputs.len(),
+                input_path.display()
+            );
+        }
+        let input = input_path.clone();
+        if !input.is_file() {
+            bail!("输入文件不存在: {}", input.display());
+        }
 
     let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
     println!("FFmpeg : {}", version_line(&ffmpeg));
@@ -496,12 +534,21 @@ fn main() -> Result<()> {
         let meta = autovmaftarget::probe_video(&cfg.ffprobe, &cfg.input)?;
         println!("视频   : {}", video_line(&meta, args.bitrate_max));
 
-        let clip = autovmaftarget::effective_clip(&meta, cfg.clip);
+        let mut clip = autovmaftarget::effective_clip(&meta, cfg.clip);
         if (clip - cfg.clip).abs() > 1e-9 {
             println!(
-                "片段   : {:.1}s → {:.1}s（视频仅 {:.1}s，自动缩短）",
-                cfg.clip, clip, meta.duration
+                "片段   : {:.1}s → {:.1}s（超过片长，改用全片）",
+                cfg.clip, clip
             );
+        }
+        if let Some(rc) = cfg.random {
+            if rc.count as f64 * clip > meta.duration {
+                println!(
+                    "随机   : {} 段 × {:.1}s 超过片长 {:.1}s，改用全片采样",
+                    rc.count, clip, meta.duration
+                );
+                clip = meta.duration;
+            }
         }
         let mut dry_cfg = cfg.clone();
         dry_cfg.clip = clip;
@@ -565,7 +612,7 @@ fn main() -> Result<()> {
             cfg.model
         );
         println!("\n--dry-run：以上只是计划，未执行任何编码。");
-        return Ok(());
+        continue;
     }
 
     let outcome = run_search(&cfg, |s| println!("{s}"), |_| {})?;
@@ -632,6 +679,7 @@ fn main() -> Result<()> {
             autovmaftarget::full_verify(&cfg, kbps, &out, args.full_skip, &|s| println!("{s}"))?;
         println!("{}", report.summary());
         println!("文件: {}", report.output.display());
+    }
     }
     Ok(())
 }
