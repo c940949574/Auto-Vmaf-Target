@@ -59,6 +59,7 @@ pub fn looks_like_video(path: &Path) -> bool {
 
 /// 运行 ffmpeg 并纳入停止管理：强停时可被 taskkill 精确命中
 fn run_status(cmd: &mut std::process::Command) -> Result<std::process::ExitStatus> {
+    crate::ensure_not_stopped()?;
     use std::process::Stdio;
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
     let mut child = cmd.spawn().with_context(|| "无法启动 ffmpeg")?;
@@ -500,6 +501,8 @@ pub fn encode_video_audio(
     let opus = td.path().join("audio.opus");
     // 静音版：这是封装用的临时音轨，不该打印成「输出」
     encode_opus_file(ffmpeg, video, kbps, &opus)?;
+    // opus 阶段若被强停，不要接着 spawn 封装用的 ffmpeg
+    crate::ensure_not_stopped()?;
     mux_video_audio(ffmpeg, ffprobe, video, &opus, output)?;
     let size = fs::metadata(output).map(|m| m.len()).unwrap_or(0);
     log(&format!(
@@ -542,6 +545,8 @@ pub fn process_video(
             let mid = td.path().join("video_only.mkv");
             log("步骤 1/2：重编画面（音轨暂时原样 copy）");
             crate::encode_full(cfg, v_kbps, &mid, log, progress)?;
+            // 步骤 1 被强停的话，不要接着启动步骤 2 的 opus/封装 ffmpeg
+            crate::ensure_not_stopped()?;
             log("步骤 2/2：音轨换成 opus，画面 stream copy");
             encode_video_audio(ffmpeg, ffprobe, &mid, a_kbps, out, "画面已重编码，音轨 opus", log)?;
             Ok(())

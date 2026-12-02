@@ -372,6 +372,16 @@ pub fn stop_requested() -> bool {
     stop_level() > 0
 }
 
+/// spawn 子进程前的统一闸门：已请求停止就不再启动新的 ffmpeg/ffprobe。
+/// 强停 kill 掉当前进程后，降级重试循环 / 下一步流程若继续 spawn，
+/// 用户会看到「已杀掉」但进程又起来了，被迫反复点「立即终止」。
+pub(crate) fn ensure_not_stopped() -> Result<()> {
+    if stop_requested() {
+        bail!("已请求停止");
+    }
+    Ok(())
+}
+
 fn untrack_child(pid: u32) {
     if let Ok(mut v) = ACTIVE_PIDS.lock() { v.retain(|p| *p != pid); }
 }
@@ -719,6 +729,68 @@ pub fn auto_cap_kbps(meta: &Meta) -> u32 {
     }
 }
 
+/// 解析「码率上限」输入框：
+/// - 空 / 0 / auto / 自动 → None（维持自动上限 = 原片 75%）
+/// - 末尾 %：`50%` → 原片码率的 50%
+/// - 0<x<1 的小数：`0.5` → 原片码率的 50%
+/// - ≥1 的数字：`8000` → 8000 kbps（兼容原来的绝对码率输入）
+///
+/// 百分比需要原片码率；探测不到时返回 None，交给自动上限兜底。
+pub fn parse_cap_input(input: &str, src_kbps: Option<u32>) -> Option<u32> {
+    let s = input.trim();
+    if s.is_empty() || s == "0" || s.eq_ignore_ascii_case("auto") || s == "自动" {
+        return None;
+    }
+    if let Some(num) = s.strip_suffix('%') {
+        let pct: f64 = num.trim().parse().ok()?;
+        if !pct.is_finite() || pct <= 0.0 { return None; }
+        let src = src_kbps?;
+        return Some(((src as f64 * pct / 100.0).round() as u32).max(100));
+    }
+    let v: f64 = s.parse().ok()?;
+    if !v.is_finite() || v <= 0.0 { return None; }
+    if v < 1.0 {
+        let src = src_kbps?;
+        return Some(((src as f64 * v).round() as u32).max(100));
+    }
+    Some(v.round() as u32)
+}
+
+#[cfg(test)]
+mod cap_input_tests {
+    use super::parse_cap_input;
+
+    #[test]
+    fn parses_absolute_kbps() {
+        assert_eq!(parse_cap_input("8000", Some(10000)), Some(8000));
+        assert_eq!(parse_cap_input(" 3000 ", None), Some(3000));
+    }
+
+    #[test]
+    fn parses_percent_and_ratio() {
+        // 50% = 原片 10000 的 50%
+        assert_eq!(parse_cap_input("50%", Some(10000)), Some(5000));
+        assert_eq!(parse_cap_input("0.5", Some(10000)), Some(5000));
+        assert_eq!(parse_cap_input("75%", Some(8000)), Some(6000));
+    }
+
+    #[test]
+    fn percent_without_source_falls_back() {
+        assert_eq!(parse_cap_input("50%", None), None);
+        assert_eq!(parse_cap_input("0.5", None), None);
+    }
+
+    #[test]
+    fn auto_and_invalid() {
+        assert_eq!(parse_cap_input("0", Some(10000)), None);
+        assert_eq!(parse_cap_input("auto", None), None);
+        assert_eq!(parse_cap_input("自动", None), None);
+        assert_eq!(parse_cap_input("", None), None);
+        assert_eq!(parse_cap_input("abc", Some(10000)), None);
+        assert_eq!(parse_cap_input("-5", Some(10000)), None);
+    }
+}
+
 /// 码率来源的一句话说明，CLI 运行横幅和 dry-run 共用。
 pub fn bitrate_source_note(meta: &Meta, cap_override: Option<u32>) -> String {
     match (meta.bitrate_kbps, cap_override) {
@@ -942,6 +1014,7 @@ pub fn rate_control_args(codec: &str, kbps: u32) -> Vec<String> {
 }
 
 fn run_cmd(cmd: &mut Command) -> Result<Output> {
+    ensure_not_stopped()?;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
     let child = cmd
         .spawn()
@@ -959,6 +1032,7 @@ fn run_cmd(cmd: &mut Command) -> Result<Output> {
 }
 
 fn run_timeout(mut cmd: Command, secs: u64) -> Option<Output> {
+    if stop_requested() { return None; }
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
@@ -1369,7 +1443,12 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
         let mut cmd = build(t, rc);
         match run_cmd(&mut cmd) {
             Ok(_) => return Ok(()),
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                // 强停 kill 掉 ffmpeg 后会走到这里；停止中不能再降级重试，
+                // 否则又 spawn 下一个 ffmpeg，用户要反复点「立即终止」
+                if stop_requested() { return Err(e); }
+                last_err = Some(e)
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("编码 {kbps} kbps 失败：没有可用的参数组合")))
@@ -1727,6 +1806,7 @@ fn run_encode_with_progress(
     duration: f64,
     progress: &dyn Fn(EncodeProgress),
 ) -> Result<()> {
+    ensure_not_stopped()?;
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = cmd.spawn().context("无法启动 ffmpeg")?;
     let _guard = PidGuard::new(&child);
@@ -1843,7 +1923,10 @@ pub fn encode_full(
                 log(&format!("整片输出 -> {}", out.display()));
                 return Ok(());
             }
-            Err(e) => last_err = Some(e),
+            Err(e) => {
+                if stop_requested() { return Err(e); }
+                last_err = Some(e)
+            }
         }
     }
     Err(last_err.unwrap_or_else(|| anyhow!("整片压缩失败：没有可用的参数组合")))

@@ -71,9 +71,14 @@ struct GuiPrefs {
     m_ssim: bool,
     bitrate_min: u32,
     bitrate_max: u32,
+    /// 码率上限表达式（新），优先于 bitrate_max；空串时从旧字段迁移
+    bitrate_max_expr: String,
     full_skip: u32,
     full_keep: bool,
     auto_full: bool,
+    /// 旧配置文件没有这个字段，缺省按「开」处理
+    #[serde(default = "default_cap_fallback")]
+    cap_fallback: bool,
     auto_measure: bool,
     full_out_dir: Option<PathBuf>,
     audio_target: String,
@@ -84,6 +89,113 @@ struct GuiPrefs {
     audio_video_mux: bool,
     audio_video_kbps: u32,
     keep_partial: bool,
+}
+
+fn default_cap_fallback() -> bool { true }
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::stamp_now;
+
+    #[test]
+    fn stamp_shape() {
+        let s = stamp_now();
+        // yyyyMMdd-mmss = 8 位日期 + '-' + 4 位时分
+        assert_eq!(s.len(), 13, "时间戳格式异常: {s}");
+        assert_eq!(s.as_bytes()[8], b'-');
+        let date = &s[..8];
+        let time = &s[9..];
+        assert!(date.chars().all(|c| c.is_ascii_digit()));
+        assert!(time.chars().all(|c| c.is_ascii_digit()));
+        let mm: u32 = date[4..6].parse().unwrap();
+        let dd: u32 = date[6..8].parse().unwrap();
+        let hh: u32 = time[..2].parse().unwrap();
+        let mi: u32 = time[2..].parse().unwrap();
+        assert!((1..=12).contains(&mm), "月份异常: {mm}");
+        assert!((1..=31).contains(&dd), "日期异常: {dd}");
+        assert!(hh < 24, "小时异常: {hh}");
+        assert!(mi < 60, "分钟异常: {mi}");
+    }
+}
+
+/// 本地时间的 yyyyMMdd-mmss（Windows 用 GetLocalTime 拿真实本地时区，零依赖）
+fn stamp_now() -> String {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct SysTime {
+            w_year: u16,
+            w_month: u16,
+            w_day_of_week: u16,
+            w_day: u16,
+            w_hour: u16,
+            w_minute: u16,
+            w_second: u16,
+            w_milliseconds: u16,
+        }
+        unsafe extern "system" {
+            fn GetLocalTime(st: *mut SysTime);
+        }
+        let mut st = SysTime::default();
+        unsafe { GetLocalTime(&mut st) };
+        format!(
+            "{:04}{:02}{:02}-{:02}{:02}",
+            st.w_year, st.w_month, st.w_day, st.w_hour, st.w_minute
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let days = secs.div_euclid(86400);
+        let rem = secs.rem_euclid(86400);
+        let hour = rem / 3600;
+        let minute = (rem % 3600) / 60;
+        let z = days + 719468;
+        let era = if z >= 0 { z } else { z - 146096 } / 146097;
+        let doe = z - era * 146097;
+        let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        let mut y = yoe + era * 400;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = mp + if mp < 10 { 3 } else { -9 };
+        y += if m <= 2 { 1 } else { 0 };
+        format!("{y:04}{m:02}{d:02}-{hour:02}{minute:02}")
+    }
+}
+
+/// 没有达标片段时，在源视频所在目录写一条 errorlog：
+/// 文件名 = 父目录名_yyyyMMdd-mmss.log
+fn write_cap_fallback_errorlog(video: &std::path::Path, cap: u32, rows: &[Row]) -> Option<PathBuf> {
+    let parent_name = video
+        .parent()
+        .and_then(|p| p.file_name())
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "video".into());
+    let dir = video.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let path = dir.join(format!("{parent_name}_{}.log", stamp_now()));
+    let mut body = format!(
+        "ERROR: 没有达标片段，按搜索上限 {cap} kbps 压缩（结果必然未达标）\r\n\
+         视频: {}\r\n\
+         时间: {}\r\n",
+        video.display(),
+        stamp_now(),
+    );
+    for r in rows {
+        body.push_str(&format!(
+            "  片段 {} {} kbps 未达标 (VMAF {:.2})\r\n",
+            r.label, r.kbps, r.vmaf
+        ));
+    }
+    match std::fs::write(&path, body) {
+        Ok(()) => Some(path),
+        Err(_) => None,
+    }
 }
 
 impl Default for GuiPrefs {
@@ -109,9 +221,11 @@ impl Default for GuiPrefs {
             m_ssim: true,
             bitrate_min: 0,
             bitrate_max: 0,
+            bitrate_max_expr: String::new(),
             full_skip: 10,
             full_keep: true,
             auto_full: false,
+            cap_fallback: true,
             auto_measure: false,
             full_out_dir: None,
             audio_target: "both".into(),
@@ -156,10 +270,12 @@ impl GuiPrefs {
             m_psnr: app.m_psnr,
             m_ssim: app.m_ssim,
             bitrate_min: app.bitrate_min,
-            bitrate_max: app.bitrate_max,
+            bitrate_max: app.bitrate_max_expr.parse::<u32>().unwrap_or(0),
+            bitrate_max_expr: app.bitrate_max_expr.clone(),
             full_skip: app.full_skip,
             full_keep: app.full_keep,
             auto_full: app.auto_full,
+            cap_fallback: app.cap_fallback,
             auto_measure: app.auto_measure,
             full_out_dir: app.full_out_dir.clone(),
             audio_target: audio_target_key(app.audio_target).into(),
@@ -281,7 +397,8 @@ pub struct App {
     /// 当前 ffmpeg 实际支持的附加指标
     metrics_avail: MetricSet,
     bitrate_min: u32,
-    bitrate_max: u32,
+    /// 码率上限表达式：空/0/auto=自动原片75%；50% 或 0.5=原片的50%；8000=8000kbps
+    bitrate_max_expr: String,
     cancel: Arc<AtomicBool>,
     running: bool,
     progress: f32,
@@ -295,6 +412,8 @@ pub struct App {
     full_keep: bool,
     /// 搜索出达标码率后，自动用它压全片
     auto_full: bool,
+    /// 没有达标片段时，是否按搜索上限压全片（默认开；关掉则跳过并继续队列）
+    cap_fallback: bool,
     /// 全片压缩完成后自动对成品做全片测量
     auto_measure: bool,
     /// 批处理队列（多选文件 / 文件夹扫描），第一个正在处理
@@ -657,7 +776,11 @@ impl App {
             m_ssim: prefs.m_ssim,
             metrics_avail: MetricSet::NONE,
             bitrate_min: prefs.bitrate_min,
-            bitrate_max: prefs.bitrate_max,
+            bitrate_max_expr: if prefs.bitrate_max_expr.trim().is_empty() {
+                if prefs.bitrate_max > 0 { prefs.bitrate_max.to_string() } else { String::new() }
+            } else {
+                prefs.bitrate_max_expr.clone()
+            },
             cancel: Arc::new(AtomicBool::new(false)),
             running: false,
             progress: 0.0,
@@ -668,6 +791,7 @@ impl App {
             full_out_dir: prefs.full_out_dir.clone(),
             full_keep: prefs.full_keep,
             auto_full: prefs.auto_full,
+            cap_fallback: prefs.cap_fallback,
             auto_measure: prefs.auto_measure,
             queue: Vec::new(),
             batch_rows: Vec::new(),
@@ -736,10 +860,16 @@ impl App {
         self.m_psnr = p.m_psnr;
         self.m_ssim = p.m_ssim;
         self.bitrate_min = p.bitrate_min;
-        self.bitrate_max = p.bitrate_max;
+        // 旧配置只有 bitrate_max（纯 kbps），新配置优先用表达式
+        self.bitrate_max_expr = if p.bitrate_max_expr.trim().is_empty() {
+            if p.bitrate_max > 0 { p.bitrate_max.to_string() } else { String::new() }
+        } else {
+            p.bitrate_max_expr.clone()
+        };
         self.full_skip = p.full_skip;
         self.full_keep = p.full_keep;
         self.auto_full = p.auto_full;
+        self.cap_fallback = p.cap_fallback;
         self.auto_measure = p.auto_measure;
         self.full_out_dir = None;
         self.audio_seconds = p.audio_seconds;
@@ -936,7 +1066,11 @@ impl App {
             preset: self.preset.clone(),
             tune: self.tune.clone(),
             bitrate_min: (self.bitrate_min > 0).then_some(self.bitrate_min),
-            bitrate_max: (self.bitrate_max > 0).then_some(self.bitrate_max),
+            // 支持 50% / 0.5 = 原片码率的 50%；原片码率未知时回退自动上限
+            bitrate_max: crate::parse_cap_input(
+                &self.bitrate_max_expr,
+                self.meta.as_ref().and_then(|m| m.bitrate_kbps),
+            ),
             max_iter: self.max_iter,
             parallel: self.parallel,
             metrics: MetricSet {
@@ -1507,6 +1641,11 @@ impl App {
                     meta,
                     cancelled,
                 } => {
+                    // 没达标时按搜索上限压；meta 下面要 move 进 self，先算好 cap
+                    let fallback_cap = self.make_cfg()
+                        .and_then(|cfg| crate::bitrate_plan(&cfg, &meta).ok())
+                        .map(|plan| plan.cap)
+                        .unwrap_or_else(|| crate::auto_cap_kbps(&meta));
                     self.meta = Some(meta);
                     self.rows = rows;
                     self.running = false;
@@ -1526,24 +1665,49 @@ impl App {
                     }
                     // 达标后自动压全片：按当前处理目标分派，别把音轨留在原样 copy
                     if self.auto_full && !cancelled {
-                        if let Some(best) = global_recommendation(&self.rows) {
-                            self.full_kbps = best;
-                            // 音频路径的画面码率是独立字段，自动压制时同步为搜索建议值
-                            if self.audio_target != crate::audio::AudioTarget::Video {
-                                self.audio_video_kbps = best;
+                        // 没有达标片段时按搜索上限压（和 CLI --full 一致），不要卡住整个批处理
+                        let best = match global_recommendation(&self.rows) {
+                            Some(b) => (b, false),
+                            None => {
+                                if self.cap_fallback {
+                                    let msg = format!(
+                                        "没有达标片段，按搜索上限 {fallback_cap} kbps 压缩（结果必然未达标）"
+                                    );
+                                    self.log.push(format!("ERROR: {msg}"));
+                                    // errorlog 落在源视频目录，文件名 = 父目录名_yyyyMMdd-mmss.log
+                                    if let Some(v) = self.video.clone() {
+                                        match write_cap_fallback_errorlog(&v, fallback_cap, &self.rows) {
+                                            Some(p) => self.log.push(format!("错误日志: {}", p.display())),
+                                            None => self.log.push("错误日志写入失败（目录不可写）".into()),
+                                        }
+                                    }
+                                    (fallback_cap, true)
+                                } else {
+                                    // 关掉兜底：跳过压缩，继续队列
+                                    self.log.push(
+                                        "ERROR: 没有达标片段，且已关闭「按上限压」；跳过本文件".into(),
+                                    );
+                                    self.advance_queue();
+                                    continue;
+                                }
                             }
-                            self.log.push(format!(
-                                "自动全片压缩（{}）：使用建议码率 {} kbps",
-                                self.audio_target.label(),
-                                best
-                            ));
-                            if self.audio_target == crate::audio::AudioTarget::Video {
-                                self.start_full_encode();
-                            } else {
-                                self.start_audio_encode();
-                            }
+                        };
+                        let kbps = best.0;
+                        self.full_kbps = kbps;
+                        // 音频路径的画面码率是独立字段，自动压制时同步为搜索建议值
+                        if self.audio_target != crate::audio::AudioTarget::Video {
+                            self.audio_video_kbps = kbps;
+                        }
+                        self.log.push(format!(
+                            "自动全片压缩（{}）：使用{}码率 {} kbps",
+                            self.audio_target.label(),
+                            if best.1 { "上限" } else { "建议" },
+                            kbps
+                        ));
+                        if self.audio_target == crate::audio::AudioTarget::Video {
+                            self.start_full_encode();
                         } else {
-                            self.log.push("没有达标片段，跳过自动全片压缩".into());
+                            self.start_audio_encode();
                         }
                     } else if !cancelled {
                         // 未勾自动压缩：搜完就推进队列的下一个
@@ -1575,6 +1739,9 @@ impl App {
                     self.full_measuring = false;
                     self.log.push(report.summary());
                     self.full_report = Some(*report);
+                    if self.auto_full && !self.queue.is_empty() {
+                        self.advance_queue();
+                    }
                 }
                 Ev::FullErr(e) => {
                     self.full_encoding = false;
@@ -1582,12 +1749,21 @@ impl App {
                     self.encode_status = None;
                     self.log.push(format!("全片处理失败: {e}"));
                     self.cleanup_partial();
+                    if self.auto_full && !self.queue.is_empty() {
+                        self.log.push("批处理：本文件压缩失败，继续下一个".into());
+                        self.advance_queue();
+                    }
                 }
                 Ev::Error(e) => {
                     self.log.push(format!("错误: {e}"));
                     self.running = false;
                     self.detecting = false;
                     self.cleanup_partial();
+                    // 批处理中单个文件失败不能阻断整个队列，继续下一个
+                    if !self.queue.is_empty() {
+                        self.log.push("批处理：本文件失败，继续下一个".into());
+                        self.advance_queue();
+                    }
                 }
             }
         }
@@ -2177,13 +2353,19 @@ impl eframe::App for App {
                 ui.horizontal(|ui| {
                     ui.label("码率下限 kbps");
                     ui.add(egui::DragValue::new(&mut self.bitrate_min).range(0..=200000));
-                    ui.label("上限 kbps");
-                    ui.add(egui::DragValue::new(&mut self.bitrate_max).range(0..=200000));
-                    let hint = match &self.meta {
-                        Some(m) => {
-                            format!("0 = 自动（原片 75% ≈ {} kbps）", crate::auto_cap_kbps(m))
-                        }
-                        None => "0 = 自动（原片码率的 75%）".to_string(),
+                    ui.label("上限");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.bitrate_max_expr)
+                            .desired_width(90.0)
+                            .hint_text("0=自动"),
+                    ).on_hover_text("可填 kbps（如 8000）、百分数（如 50%）或小数（如 0.5 = 原片 50%）");
+                    let src = self.meta.as_ref().and_then(|m| m.bitrate_kbps);
+                    let parsed = crate::parse_cap_input(&self.bitrate_max_expr, src);
+                    let hint = match (&self.meta, parsed) {
+                        (Some(m), Some(k)) => format!("= {k} kbps（原片 {} kbps）", m.bitrate_kbps.unwrap_or(0)),
+                        (Some(m), None) => format!("0/auto = 原片 75% ≈ {} kbps", crate::auto_cap_kbps(m)),
+                        (None, Some(k)) => format!("= {k} kbps"),
+                        (None, None) => "原片码率未知，50%/0.5 会退回自动上限".to_string(),
                     };
                     ui.label(hint);
                 });
@@ -2400,8 +2582,16 @@ impl eframe::App for App {
             }
             ui.checkbox(&mut self.auto_full, "搜索出达标码率后自动压全片")
                 .on_hover_text(
-                    "搜索一结束就用建议码率开始全片压缩；没有达标片段时不启动，也不会覆盖已有成品",
+                    "搜索一结束就用建议码率开始全片压缩；没有达标片段时按下面的「按上限压」开关处理",
                 );
+            ui.checkbox(
+                &mut self.cap_fallback,
+                "没达标时按上限压（写 errorlog）",
+            )
+            .on_hover_text(
+                "默认开：所有片段都没达标时，按搜索上限码率压全片，并在源视频目录写错误日志；\
+                 关掉则跳过本文件、继续批处理队列",
+            );
             ui.checkbox(&mut self.auto_measure, "压完全片后自动测量")
                 .on_hover_text(
                     "全片压缩一结束就对成品测 VMAF/PSNR，不用再点「全片测量」；手动测量仍可用",
