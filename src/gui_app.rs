@@ -2,7 +2,8 @@ use crate::{
     EncodeProgress, EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, TargetMetric,
     auto_cap_kbps, codec_tag, default_full_output_in, default_preset, detect_encoders, detect_metrics,
     detect_models, encode_full, full_measure_only, global_recommendation, has_libvmaf,
-    kbps_from_output_name, preset_choices, probe_video, recommend_model, run_search, version_line,
+    kbps_from_output_name, optimal_encode_params, preset_choices, probe_video, recommend_model,
+    run_search, version_line,
 };
 use eframe::egui;
 use std::fs::File;
@@ -58,6 +59,10 @@ struct GuiPrefs {
     target: String,
     preset: String,
     tune: String,
+    /// 用户自定义 ffmpeg 编码参数（原始字符串，使用时再拆）
+    ffmpeg_extra: String,
+    /// 用率失真曲线拟合法搜索（由「最优压缩」按钮开启）
+    use_curve: bool,
     clip_skip: u32,
     clip: f64,
     at_text: String,
@@ -208,6 +213,8 @@ impl Default for GuiPrefs {
             target: "vmaf".into(),
             preset: String::new(),
             tune: "hq".into(),
+            ffmpeg_extra: String::new(),
+            use_curve: false,
             clip_skip: 1,
             clip: 15.0,
             at_text: "00:05:15".into(),
@@ -258,6 +265,8 @@ impl GuiPrefs {
             target: target_key(app.target).into(),
             preset: app.preset.clone(),
             tune: app.tune.clone(),
+            ffmpeg_extra: app.ffmpeg_extra.clone(),
+            use_curve: app.use_curve,
             clip_skip: app.clip_skip,
             clip: app.clip,
             at_text: app.at_text.clone(),
@@ -389,6 +398,10 @@ pub struct App {
     seed: u64,
     preset: String,
     tune: String,
+    /// 自定义 ffmpeg 编码参数（原始字符串）
+    ffmpeg_extra: String,
+    /// 用率失真曲线拟合法搜索（由「最优压缩」按钮开启）
+    use_curve: bool,
     max_iter: usize,
     parallel: usize,
     m_xpsnr: bool,
@@ -769,6 +782,8 @@ impl App {
             seed: prefs.seed,
             preset: prefs.preset.clone(),
             tune: prefs.tune.clone(),
+            ffmpeg_extra: prefs.ffmpeg_extra.clone(),
+            use_curve: false,
             max_iter: prefs.max_iter,
             parallel: prefs.parallel,
             m_xpsnr: prefs.m_xpsnr,
@@ -854,6 +869,8 @@ impl App {
         self.seed = p.seed;
         self.preset = String::new();
         self.tune = p.tune;
+        self.ffmpeg_extra = p.ffmpeg_extra;
+        self.use_curve = false; // 曲线法是一次性动作，不随偏好持久化
         self.max_iter = p.max_iter;
         self.parallel = p.parallel;
         self.m_xpsnr = p.m_xpsnr;
@@ -925,7 +942,7 @@ impl App {
             }
             self.queue.clear();
             self.batch_rows.clear();
-            self.load_first(&PathBuf::from(s));
+            let _ = self.load_first(&PathBuf::from(s));
         }
     }
 
@@ -971,29 +988,60 @@ impl App {
         self.batch_rows.clear();
         self.log.clear();
         self.log.push(format!("批处理队列：{} 个文件", files.len()));
-        let first = files.remove(0);
+        // 队首可能在扫描后被删：往前跳过不存在的文件，直到找到可载入的
+        let first = loop {
+            match files.first() {
+                Some(p) => {
+                    let p = p.clone();
+                    files.remove(0);
+                    if p.is_file() { break Some(p); }
+                    self.log.push(format!("ERROR: 文件不存在，跳过：{}", p.display()));
+                }
+                None => break None,
+            }
+        };
         self.queue = files;
-        self.load_first(&first);
+        match first {
+            Some(p) => { self.load_first(&p); }
+            None => self.log.push("ERROR: 队列里的文件都不存在，无可处理项".into()),
+        }
     }
 
-    /// 队列推进：搜索完成后自动载入下一个并开跑
+    /// 队列推进：搜索完成后自动载入下一个并开跑；不存在的文件直接跳过
     fn advance_queue(&mut self) -> bool {
-        if self.queue.is_empty() {
+        while !self.queue.is_empty() {
+            let next = self.queue.remove(0);
+            let remain = self.queue.len();
+            self.log.push(format!(
+                "批处理：载入下一个（剩余 {remain} 个）：{}",
+                next.display()
+            ));
+            if !self.load_first(&next) {
+                continue; // 文件被删，跳过，继续下一个
+            }
+            self.start();
+            return true;
+        }
+        false
+    }
+
+    /// 载入队列的第一个文件；probe 失败时按纯音频处理。
+    /// 返回 false 表示文件不存在（被删/移动），调用方应跳过它。
+    fn load_first(&mut self, p: &Path) -> bool {
+        if !p.is_file() {
+            self.log.push(format!(
+                "ERROR: 文件不存在，跳过：{}", p.display()
+            ));
+            // 清掉可能的旧状态，避免用上一个文件的信息误跑
+            self.video = None;
+            self.meta = None;
+            self.rows.clear();
+            self.full_out = None;
+            self.full_temp = None;
+            self.full_report = None;
+            self.full_out_dir = None;
             return false;
         }
-        let next = self.queue.remove(0);
-        let remain = self.queue.len();
-        self.log.push(format!(
-            "批处理：载入下一个（剩余 {remain} 个）：{}",
-            next.display()
-        ));
-        self.load_first(&next);
-        self.start();
-        true
-    }
-
-    /// 载入队列的第一个文件；probe 失败时按纯音频处理
-    fn load_first(&mut self, p: &Path) {
         let p = p.to_path_buf();
         match probe_video(&self.ffprobe_path, &p) {
             Ok(m) => {
@@ -1031,6 +1079,7 @@ impl App {
                     .push(format!("按音频载入：{}（无视频流，仅可压音轨）", self.video.as_ref().unwrap().display()));
             }
         }
+        true
     }
 
     /// 按当前界面状态组出配置；缺视频/编码器/模型时返回 None
@@ -1082,6 +1131,8 @@ impl App {
             target: self.target,
             clip_skip: self.clip_skip.max(1),
             random,
+            ffmpeg_extra: crate::split_ffmpeg_args(&self.ffmpeg_extra),
+            use_curve: self.use_curve,
             cancel: Some(self.cancel.clone()),
         })
     }
@@ -1428,6 +1479,8 @@ impl App {
                 target: TargetMetric::Vmaf,
                 clip_skip: self.clip_skip.max(1),
                 random: None,
+                ffmpeg_extra: crate::split_ffmpeg_args(&self.ffmpeg_extra),
+                use_curve: self.use_curve,
                 cancel: Some(self.cancel.clone()),
             };
             (v, Some(c))
@@ -1649,6 +1702,8 @@ impl App {
                     self.meta = Some(meta);
                     self.rows = rows;
                     self.running = false;
+                    // 「最优压缩」是一次性动作：跑完就复位，后续手动「开始搜索」回到默认二分
+                    self.use_curve = false;
                     // 批处理：记录本文件结果，队列未空且没在自动压缩时推进下一个
                     if let Some(name) = self.video.as_ref().and_then(|p| p.file_name()) {
                         self.batch_rows
@@ -1683,10 +1738,16 @@ impl App {
                                     }
                                     (fallback_cap, true)
                                 } else {
-                                    // 关掉兜底：跳过压缩，继续队列
+                                    // 关掉兜底：跳过压缩，但仍写 errorlog（没达标本身就是异常，两种情况都留痕）
                                     self.log.push(
                                         "ERROR: 没有达标片段，且已关闭「按上限压」；跳过本文件".into(),
                                     );
+                                    if let Some(v) = self.video.clone() {
+                                        match write_cap_fallback_errorlog(&v, fallback_cap, &self.rows) {
+                                            Some(p) => self.log.push(format!("错误日志: {}", p.display())),
+                                            None => self.log.push("错误日志写入失败（目录不可写）".into()),
+                                        }
+                                    }
                                     self.advance_queue();
                                     continue;
                                 }
@@ -1757,6 +1818,7 @@ impl App {
                 Ev::Error(e) => {
                     self.log.push(format!("错误: {e}"));
                     self.running = false;
+                    self.use_curve = false;
                     self.detecting = false;
                     self.cleanup_partial();
                     // 批处理中单个文件失败不能阻断整个队列，继续下一个
@@ -2314,6 +2376,57 @@ impl eframe::App for App {
                     ui.label("二分次数");
                     ui.add(egui::DragValue::new(&mut self.max_iter).range(1..=12));
                 });
+                // 自定义 ffmpeg 编码参数：原样追加到编码命令的 tuning/rc 之后
+                ui.horizontal(|ui| {
+                    ui.label("ffmpeg 参数");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.ffmpeg_extra)
+                            .hint_text(r#"-x264-params "keyint=30:min-keyint=30""#)
+                            .desired_width(420.0),
+                    )
+                    .on_hover_text(
+                        "追加给 ffmpeg 的自定义编码参数，可覆盖预设的编码参数；\
+                         用引号包裹含空格的值。搜索片段与全片压缩都会带上。\
+                         不影响输出路径、-y、pix_fmt 等程序控制项。留空 = 不追加。",
+                    );
+                    if !self.ffmpeg_extra.trim().is_empty() {
+                        let n = crate::split_ffmpeg_args(&self.ffmpeg_extra).len();
+                        ui.label(format!("{n} 项")).on_hover_text(
+                            "实际拆出的参数个数（按空格拆分，引号内的空格不拆）",
+                        );
+                    }
+                    // 最优压缩：按编码器填入实测最优参数，并用率失真曲线法跑一次搜索。
+                    // 参数来自三段素材 36 组实测：AV1 的 tune uhq / rc-lookahead /
+                    // temporal-aq / tf_level / spatial-aq 均有效；HEVC 的 bf 0 与
+                    // tune uhq 冲突，spatial-aq 反而有害，故用另一套。
+                    let can_opt = !self.running && !self.detecting && self.video.is_some();
+                    if ui
+                        .add_enabled(can_opt, egui::Button::new("最优压缩"))
+                        .on_hover_text(
+                            "按当前编码器填入实测最优参数，并用率失真曲线拟合法搜索一次。\
+                             AV1: tune uhq + rc-lookahead + temporal-aq + tf_level + spatial-aq；\
+                             HEVC: rc-lookahead + tune uhq + temporal-aq（bf 0 与 uhq 冲突）。",
+                        )
+                        .clicked()
+                    {
+                        let codec = self
+                            .encoders
+                            .get(self.enc_idx)
+                            .map(|e| e.name.clone())
+                            .unwrap_or_default();
+                        let best = optimal_encode_params(&codec);
+                        if let Some(p) = best {
+                            self.ffmpeg_extra = p.to_string();
+                            self.use_curve = true;
+                            self.log
+                                .push(format!("最优压缩：填入 {codec} 最优参数，启用曲线拟合法"));
+                            self.log.push(format!("  {p}"));
+                            self.start();
+                        } else {
+                            self.log.push(format!("最优压缩：编码器 {codec} 没有实测最优参数"));
+                        }
+                    }
+                });
                 ui.horizontal(|ui| {
                     let is_sw = self
                         .encoders
@@ -2586,11 +2699,11 @@ impl eframe::App for App {
                 );
             ui.checkbox(
                 &mut self.cap_fallback,
-                "没达标时按上限压（写 errorlog）",
+                "没达标时按上限压",
             )
             .on_hover_text(
-                "默认开：所有片段都没达标时，按搜索上限码率压全片，并在源视频目录写错误日志；\
-                 关掉则跳过本文件、继续批处理队列",
+                "默认开：所有片段都没达标时，按搜索上限码率压全片；关掉则跳过本文件、继续批处理队列。\
+                 两种情况都会在源视频目录写 errorlog（没达标本身就是异常，都要留痕）",
             );
             ui.checkbox(&mut self.auto_measure, "压完全片后自动测量")
                 .on_hover_text(

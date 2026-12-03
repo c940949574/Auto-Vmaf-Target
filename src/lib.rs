@@ -239,6 +239,89 @@ fn probe_offset(kbps: u32) -> u32 {
     ((pct + step - 1) / step * step).max(step)
 }
 
+/// 率失真曲线拟合结果：`vmaf = vmax - k / rate^p`。
+///
+/// 实测三段不同帧率/分辨率素材（60fps 1080x1920 / 30fps 900x720 /
+/// 30fps 1920x1080）在 12 个码率点上 R² 均 > 0.999，最大残差 < 0.07 VMAF。
+/// 相比 ln(rate) 线性模型（R² 0.90~0.97）显著更准，因为编码器在高码率段
+/// 会饱和，不是对数直线。
+#[derive(Clone, Copy, Debug)]
+pub struct RateCurve {
+    pub vmax: f64,
+    pub k: f64,
+    pub p: f64,
+}
+
+impl RateCurve {
+    /// 求达到目标 VMAF 所需的码率（kbps）。目标不可达时返回 None。
+    pub fn rate_for(&self, target: f64) -> Option<f64> {
+        if self.vmax <= target || self.k <= 0.0 || self.p <= 0.0 {
+            return None;
+        }
+        Some((self.k / (self.vmax - target)).powf(1.0 / self.p))
+    }
+
+    /// 给定码率预测 VMAF。
+    pub fn vmaf_at(&self, rate_kbps: f64) -> f64 {
+        if rate_kbps <= 0.0 {
+            return f64::NEG_INFINITY;
+        }
+        self.vmax - self.k / rate_kbps.powf(self.p)
+    }
+}
+
+/// 用 (实际码率, VMAF) 样本拟合饱和率失真曲线。
+///
+/// 做法：对指数 p 做一维网格搜索；给定 p 时模型对 (vmax, k) 是线性的
+/// （令 x = rate^-p，则 vmaf = vmax - k·x），用最小二乘闭式解。
+/// 至少 3 个不同码率点；点太少或全部 VMAF 相同时返回 None。
+pub fn fit_rate_curve(samples: &[(f64, f64)]) -> Option<RateCurve> {
+    if samples.len() < 3 {
+        return None;
+    }
+    let mut best: Option<(RateCurve, f64)> = None;
+    // p 覆盖实测范围（0.53~0.85）并留余量；0.05~1.5 足够宽。
+    for i in 1..=60 {
+        let p = 0.05 + i as f64 * 0.025;
+        let mut sx = 0.0;
+        let mut sy = 0.0;
+        let mut sxx = 0.0;
+        let mut sxy = 0.0;
+        for &(rate, vmaf) in samples {
+            if rate <= 0.0 || !vmaf.is_finite() {
+                return None;
+            }
+            let x = -rate.powf(-p); // vmaf = vmax + k*x，x = -rate^-p
+            sx += x;
+            sy += vmaf;
+            sxx += x * x;
+            sxy += x * vmaf;
+        }
+        let n = samples.len() as f64;
+        let den = n * sxx - sx * sx;
+        if den.abs() < 1e-12 {
+            continue;
+        }
+        let k = (n * sxy - sx * sy) / den;
+        let vmax = (sy - k * sx) / n;
+        if !k.is_finite() || !vmax.is_finite() || k <= 0.0 {
+            continue;
+        }
+        let curve = RateCurve { vmax, k, p };
+        let sse: f64 = samples
+            .iter()
+            .map(|&(rate, vmaf)| {
+                let d = vmaf - curve.vmaf_at(rate);
+                d * d
+            })
+            .sum();
+        if best.map_or(true, |(_, e)| sse < e) {
+            best = Some((curve, sse));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
 #[derive(Clone, Debug)]
 pub struct SearchConfig {
     pub input: PathBuf,
@@ -268,8 +351,39 @@ pub struct SearchConfig {
     pub clip_skip: u32,
     /// 随机片段采样；设置后忽略 `at` / `center`
     pub random: Option<RandomClips>,
+    /// 自定义 ffmpeg 参数（原样追加到编码命令的 tuning/rc 之后，可覆盖默认编码参数）
+    pub ffmpeg_extra: Vec<String>,
+    /// 用率失真曲线拟合法搜索（分散探 3 点→拟合→解析求码率），而非逐次二分
+    pub use_curve: bool,
     /// 外部取消标志
     pub cancel: Option<Arc<AtomicBool>>,
+}
+
+/// 把用户输入的字符串拆成 ffmpeg 参数列表，支持单/双引号包裹含空格的值。
+/// 例：`-x264-params "keyint=30:min-keyint=30" -rc-lookahead 20`
+/// 拆成 ["-x264-params", "keyint=30:min-keyint=30", "-rc-lookahead", "20"]
+pub fn split_ffmpeg_args(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    for ch in s.chars() {
+        match quote {
+            Some(q) => {
+                if ch == q { quote = None; }
+                else { cur.push(ch); }
+            }
+            None => match ch {
+                '\'' | '"' => { quote = Some(ch); started = true; }
+                c if c.is_whitespace() => {
+                    if started { out.push(std::mem::take(&mut cur)); started = false; }
+                }
+                c => { cur.push(c); started = true; }
+            },
+        }
+    }
+    if started { out.push(cur); }
+    out
 }
 
 impl SearchConfig {
@@ -927,6 +1041,23 @@ pub fn default_preset(codec: &str) -> &'static str {
     }
 }
 
+/// 「最优压缩」按钮用：各编码器实测最优的 ffmpeg 追加参数。
+///
+/// 来源：同一素材 12 个码率点的参数扫描（见工作日志 2026-12-03）。
+/// AV1：tune uhq / rc-lookahead / temporal-aq / tf_level / spatial-aq 均提升 VMAF。
+/// HEVC：tune uhq / rc-lookahead / temporal-aq 有效；bf 0 与 tune uhq 冲突，
+/// spatial-aq 和 tf_level 反而有害或报错，故用另一套。
+/// 返回 None 表示该编码器没有实测结论，不应套用。
+pub fn optimal_encode_params(codec: &str) -> Option<&'static str> {
+    match codec {
+        "av1_nvenc" => Some(
+            "-tune uhq -rc-lookahead 24 -temporal-aq 1 -tf_level 4 -spatial-aq 1 -aq-strength 1",
+        ),
+        "hevc_nvenc" => Some("-rc-lookahead 24 -tune uhq -temporal-aq 1"),
+        _ => None,
+    }
+}
+
 /// 该编码器可选的 preset 取值；返回空切片表示不支持（GUI 退化成文本框）。
 pub fn preset_choices(codec: &str) -> &'static [&'static str] {
     match codec {
@@ -1416,6 +1547,9 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
             .arg(&cfg.codec);
         cmd.args(tuning);
         cmd.args(rc);
+        // 用户自定义参数放在 rc 之后：可覆盖 tuning/rc 的默认值，
+        // 但 -pix_fmt/-fps_mode/-y/out 仍由程序控制，避免破坏输出路径
+        cmd.args(&cfg.ffmpeg_extra);
         cmd.arg("-pix_fmt")
             .arg("yuv420p")
             .arg("-fps_mode")
@@ -1885,6 +2019,8 @@ pub fn encode_full(
             .arg(&cfg.codec);
         cmd.args(tuning);
         cmd.args(rc);
+        // 同上：自定义参数可覆盖默认编码参数，不动后续封装/元数据
+        cmd.args(&cfg.ffmpeg_extra);
         cmd.arg("-pix_fmt")
             .arg("yuv420p")
             .arg("-c:a")
@@ -2577,6 +2713,45 @@ fn search_one(
         lo = next;
     }
 
+    // 曲线拟合快速定位：实测三段素材证明 VMAF = vmax - k/rate^p 的
+    // R² > 0.999。粗扫已产生分散的实测点，直接拟合解析求出目标码率，
+    // 通常一次探测就能把区间收窄到很接近答案，省掉多次二分。
+    // 仅在「纯 VMAF 判定」时启用；SSIM/Both 判定仍需原二分（拟合模型是 VMAF 的）。
+    // 曲线拟合实验特性，默认关闭。
+    // 实测 A/B（1920x1080 30fps，阈值 90/92.5/95）：拟合法探测点 12/13/16，
+    // 纯二分 12/12/14 —— 因为现有并行粗扫 + hint 已很高效，拟合点基本落在
+    // 二分本来就要探的位置，多出的探测是净开销。设 AVT_CURVE_FIT=1 可启用。
+    // 保留此路径是为了极端场景（粗扫点极分散、无 hint）下备用与继续研究。
+    if cfg.target == TargetMetric::Vmaf && std::env::var("AVT_CURVE_FIT").is_ok() {
+        let mut pts: Vec<(f64, f64)> = cache
+            .iter()
+            .filter(|(_, s)| s.actual_kbps > 0 && s.vmaf.is_finite())
+            .map(|(_, s)| (s.actual_kbps as f64, s.vmaf))
+            .collect();
+        pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        // 去掉重复码率点，保证模型看到的是分散样本
+        pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0);
+        if let Some(curve) = fit_rate_curve(&pts) {
+            if let Some(pred) = curve.rate_for(cfg.threshold) {
+                let guess = snap_kbps(pred.round() as u32);
+                if guess > lo && guess < hi && !cache.contains_key(&guess) {
+                    log(&format!(
+                        "   率失真拟合预测 {} kbps 可达 VMAF {:.1}（Vmax={:.1}, p={:.2}）",
+                        guess, cfg.threshold, curve.vmax, curve.p
+                    ));
+                    let s = evaluate(
+                        cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, guess, log,
+                    )?;
+                    if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+                        hi = guess;
+                    } else {
+                        lo = guess;
+                    }
+                }
+            }
+        }
+    }
+
     for _ in 0..cfg.max_iter {
         if is_cancelled(cfg) {
             return Err(CancelledError.into());
@@ -2658,6 +2833,196 @@ fn search_one(
         }
     }
 
+    Ok((best, cache[&best], trials))
+}
+
+/// 从码率阶梯里挑分散的探测点（低 / 中 / 高），用于拟合率失真曲线。
+/// 实测：3~4 个分散点预测 92.5 码率误差 0.1%~4.9%；集中低码率点误差达 17%~41%。
+fn spread_probes(rates: &[u32], count: usize) -> Vec<u32> {
+    if rates.len() <= count {
+        return rates.to_vec();
+    }
+    let mut out = Vec::new();
+    let last = rates.len() - 1;
+    for i in 0..count {
+        let idx = (i * last) / (count - 1).max(1);
+        let r = rates[idx];
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out
+}
+
+/// 从 cache 里收集 (实际码率, VMAF) 样本，按码率排序去重。
+fn curve_samples(cache: &HashMap<u32, Score>) -> Vec<(f64, f64)> {
+    let mut pts: Vec<(f64, f64)> = cache
+        .values()
+        .filter(|s| s.actual_kbps > 0 && s.vmaf.is_finite())
+        .map(|s| (s.actual_kbps as f64, s.vmaf))
+        .collect();
+    pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0);
+    pts
+}
+
+/// 基于率失真曲线拟合的搜索：分散探 3 点 → 拟合 VMAF = Vmax - k/rate^p
+/// → 解析求目标码率 → 少量验证/复验。替代"粗扫 + 多次二分"。
+#[allow(clippy::too_many_arguments)]
+fn search_one_curve(
+    cfg: &SearchConfig,
+    meta: &Meta,
+    ref_clip: &Path,
+    tag: u32,
+    work: &Path,
+    log: &dyn Fn(&str),
+) -> Result<(u32, Score, Vec<Trial>)> {
+    let rate_plan = bitrate_plan(cfg, meta)?;
+    let floor = rate_plan.floor;
+    let rates = rate_plan.rates;
+    let cap = *rates.last().unwrap();
+    let parallel = effective_parallel(cfg);
+    let mut cache: HashMap<u32, Score> = HashMap::new();
+    let mut trials: Vec<Trial> = Vec::new();
+
+    // 只在纯 VMAF 判定时可用：拟合模型的输出是 VMAF
+    if cfg.target != TargetMetric::Vmaf || rates.len() < 3 {
+        return search_one(cfg, meta, ref_clip, tag, work, None, log);
+    }
+    // 记录已测的达标点，回退时作为 hint 传给二分，避免从头重探
+    let mut last_passing: Option<u32> = None;
+
+    // ① 分散探 3 点（并行）
+    let probes = spread_probes(&rates, 3);
+    log(&format!(
+        "   曲线法：先并行探测 {} kbps",
+        probes.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" / ")
+    ));
+    let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, &probes, parallel, log)?;
+    for (k, s) in res {
+        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+            last_passing = Some(last_passing.map_or(k, |p| p.min(k)));
+        }
+        cache.insert(k, s);
+        trials.push(s.to_trial(k));
+    }
+
+    // ② 拟合 + 解析求目标码率；最多 3 轮（每轮验证一个点，偏差大就重新拟合）
+    let mut best: Option<u32> = None;
+    for round in 0..3 {
+        if is_cancelled(cfg) {
+            return Err(CancelledError.into());
+        }
+        let pts = curve_samples(&cache);
+        let curve = match fit_rate_curve(&pts) {
+            Some(c) => c,
+            None => break,
+        };
+        let pred = match curve.rate_for(cfg.threshold) {
+            Some(r) if r.is_finite() => r,
+            _ => {
+                // 目标 VMAF 超过饱和上限 Vmax：不可达，直接给最高码率
+                log(&format!(
+                    "   曲线法：目标 {:.1} 超过饱和上限 Vmax={:.1}，不可达",
+                    cfg.threshold, curve.vmax
+                ));
+                best = Some(cap);
+                break;
+            }
+        };
+        let guess = snap_kbps(pred.round() as u32).clamp(floor, cap);
+        if cache.contains_key(&guess) {
+            best = Some(guess);
+            break;
+        }
+        log(&format!(
+            "   曲线法第{}轮：拟合预测 {} kbps（Vmax={:.1}, p={:.2}）",
+            round + 1, guess, curve.vmax, curve.p
+        ));
+        let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, guess, log)?;
+        if s.vmaf >= cfg.threshold {
+            last_passing = Some(guess);
+        }
+        let err = (s.vmaf - cfg.threshold).abs();
+        best = Some(guess);
+        if err <= 0.4 {
+            break;
+        }
+        // 偏差大：这个点成为新的拟合样本，下一轮重拟合
+    }
+
+    let mut best = match best {
+        Some(b) => b,
+        None => return search_one(cfg, meta, ref_clip, tag, work, None, log),
+    };
+
+    // ③ 复验：向下按网格步长探，找最小达标点。
+    // 用 bitrate_step_kbps 而非 3%：3% 在 2750 时跨过 2700，会漏掉真正的临界点。
+    loop {
+        let step = bitrate_step_kbps(best);
+        let probe = best.saturating_sub(step).max(floor);
+        if probe >= best || probe < floor || cache.contains_key(&probe) {
+            break;
+        }
+        let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log)?;
+        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+            best = probe;
+            last_passing = Some(probe);
+        } else {
+            break;
+        }
+    }
+    if !cfg.target.passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold) {
+        // 预测点差一点达标：先按网格步长向上微调最多 4 格。
+        // 差 0.07 VMAF 时只需 +1 格，比跳回大区间二分省得多。
+        for _ in 0..4 {
+            let step = bitrate_step_kbps(best);
+            let probe = best.saturating_add(step).min(cap);
+            if probe <= best || cache.contains_key(&probe) {
+                break;
+            }
+            let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log)?;
+            if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+                best = probe;
+                break;
+            }
+        }
+    }
+    if !cfg.target.passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold) {
+        // 微调后仍未达标：用 cache 里已有的达标/不达标点做区间二分，
+        // 不重探（search_one 不共享 cache，回退会重复已测点）。
+        log("   曲线法预测未达标，改用已测区间二分");
+        // hi 必须取「大于 lo 的最小达标点」：取全局最小达标点会导致
+        // 从很远的位置重新二分（1350 差 0.07 达标，却从 1000 重新爬）。
+        let mut hi = cache
+            .iter()
+            .filter(|(k, s)| **k > best && cfg.target.passes_with(s, cfg.threshold, cfg.ssim_threshold))
+            .map(|(k, _)| *k)
+            .min()
+            .unwrap_or_else(|| last_passing.filter(|&p| p > best).unwrap_or(cap));
+        let mut lo = best;
+        for _ in 0..cfg.max_iter {
+            let step = bitrate_step_kbps(hi);
+            if hi <= lo || hi - lo <= step {
+                break;
+            }
+            let mut mid = snap_kbps((lo + hi) / 2);
+            if mid <= lo || mid >= hi || cache.contains_key(&mid) {
+                mid = snap_kbps(mid + step);
+                if mid >= hi || cache.contains_key(&mid) {
+                    break;
+                }
+            }
+            let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, mid, log)?;
+            if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+                last_passing = Some(mid);
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        best = last_passing.unwrap_or(hi);
+    }
     Ok((best, cache[&best], trials))
 }
 
@@ -2772,7 +3137,13 @@ where
         log("  切无损中间片段…");
         make_ref_clip(&cfg, *start, &ref_clip)?;
 
-        match search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), hint, &log) {
+        // cfg.use_curve 或 AVT_SEARCH_CURVE=1 启用曲线法（默认仍用原二分）
+        let one = if cfg.use_curve || std::env::var("AVT_SEARCH_CURVE").is_ok() {
+            search_one_curve(&cfg, &meta, &ref_clip, i as u32, work.path(), &log)
+        } else {
+            search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), hint, &log)
+        };
+        match one {
             Ok((kbps, score, trials)) => {
                 hint = Some(kbps);
                 let pass = cfg.target.passes_with(&score, cfg.threshold, cfg.ssim_threshold);
@@ -2842,6 +3213,58 @@ pub fn recommendation_caveat(rows: &[Row]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_optimal_encode_params() {
+        let av1 = optimal_encode_params("av1_nvenc").expect("AV1 应有最优参数");
+        assert!(av1.contains("-tune uhq"));
+        assert!(av1.contains("-temporal-aq"));
+        assert!(av1.contains("-tf_level"));
+        let hevc = optimal_encode_params("hevc_nvenc").expect("HEVC 应有最优参数");
+        assert!(hevc.contains("-tune uhq"));
+        // HEVC 上 bf 0 与 tune uhq 冲突、spatial-aq 有害，都不应出现
+        assert!(!hevc.contains("-bf"));
+        assert!(!hevc.contains("spatial-aq"));
+        // 其它编码器没有实测结论
+        assert!(optimal_encode_params("libx264").is_none());
+        assert!(optimal_encode_params("h264_nvenc").is_none());
+    }
+
+    #[test]
+    fn test_fit_rate_curve() {
+        // 60fps 1080x1920 实测 12 点中的 4 个分散点（低/中/高/顶）
+        let s = [(1764.7, 83.20), (4376.9, 89.36), (8622.4, 92.42), (15952.8, 94.29)];
+        let c = fit_rate_curve(&s).expect("拟合应成功");
+        assert!((c.vmaf_at(4376.9) - 89.36).abs() < 0.5, "拟合点残差过大");
+        let r = c.rate_for(92.5).expect("92.5 应可达");
+        assert!((r - 8862.0).abs() / 8862.0 < 0.10, "92.5 码率预测偏差应 < 10%");
+
+        // 30fps 900x720
+        let s2 = [(445.3, 85.35), (1311.6, 90.11), (3146.4, 91.81), (6521.1, 92.47)];
+        let c2 = fit_rate_curve(&s2).expect("拟合应成功");
+        let r2 = c2.rate_for(92.5).expect("92.5 应可达");
+        assert!((r2 - 6572.0).abs() / 6572.0 < 0.10, "30fps 预测偏差应 < 10%");
+
+        // 目标超过饱和上限 -> 不可达
+        assert!(c2.rate_for(99.0).is_none());
+        // 样本不足
+        assert!(fit_rate_curve(&[(1000.0, 90.0), (2000.0, 92.0)]).is_none());
+    }
+
+    #[test]
+    fn test_split_ffmpeg_args() {
+        assert!(split_ffmpeg_args("").is_empty());
+        assert_eq!(split_ffmpeg_args("  "), Vec::<String>::new());
+        assert_eq!(split_ffmpeg_args("-b:v 1000k"), vec!["-b:v", "1000k"]);
+        assert_eq!(
+            split_ffmpeg_args(r#"-x264-params "keyint=30:min-keyint=30" -rc-lookahead 20"#),
+            vec!["-x264-params", "keyint=30:min-keyint=30", "-rc-lookahead", "20"]
+        );
+        assert_eq!(
+            split_ffmpeg_args("-metadata:s:v:0 'BPS=2500000'"),
+            vec!["-metadata:s:v:0", "BPS=2500000"]
+        );
+    }
 
     #[test]
     fn test_parse_time() {
@@ -2970,6 +3393,8 @@ mod tests {
             target: TargetMetric::Vmaf,
             clip_skip: 1,
             random: None,
+            ffmpeg_extra: Vec::new(),
+            use_curve: false,
             cancel: None,
         }
     }

@@ -84,6 +84,10 @@ struct Args {
     #[arg(long, default_value = "hq")]
     tune: String,
 
+    /// 追加给 ffmpeg 的自定义编码参数（如 -x264-params "keyint=30"；可覆盖默认编码参数）
+    #[arg(long, default_value = "")]
+    ffmpeg_extra: String,
+
     /// 码率搜索下限 kbps
     #[arg(long)]
     bitrate_min: Option<u32>,
@@ -386,6 +390,8 @@ fn main() -> Result<()> {
             target: autovmaftarget::TargetMetric::Vmaf,
             clip_skip: args.clip_skip,
             random: None,
+            ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),
+            use_curve: false,
             cancel: None,
         };
         let out = args.audio_out.clone().unwrap_or_else(|| {
@@ -527,6 +533,8 @@ fn main() -> Result<()> {
         clip_skip: args.clip_skip,
         random: (args.random_clips > 0)
             .then(|| autovmaftarget::RandomClips::new(args.random_clips, args.seed)),
+        ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),
+        use_curve: false,
         cancel: None,
     };
 
