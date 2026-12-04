@@ -769,6 +769,8 @@ impl App {
         } else {
             Some(PathBuf::from(prefs.temp_dir.trim()))
         });
+        // 上次异常退出（强杀/崩溃/断电）留下的 avt_* 孤儿目录，启动时清一次
+        let _ = crate::clean_stale_temp_dirs(crate::STALE_TEMP_MAX_AGE);
         let pending_codec = (!prefs.codec.is_empty()).then(|| prefs.codec.clone());
         let pending_model = (!prefs.model.is_empty()).then(|| prefs.model.clone());
         let pending_preset = (!prefs.preset.is_empty()).then(|| prefs.preset.clone());

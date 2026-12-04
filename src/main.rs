@@ -267,6 +267,8 @@ fn main() -> Result<()> {
 
     // 暂存目录在任何临时文件产生前设置；环境变量 AVT_TEMP_DIR 优先级更高
     autovmaftarget::set_temp_root(args.temp_dir.clone());
+    // 上次异常退出留下的 avt_* 孤儿目录，启动时顺手清一次
+    let _ = autovmaftarget::clean_stale_temp_dirs(autovmaftarget::STALE_TEMP_MAX_AGE);
 
     if let Some(name) = &args.doc {
         print_docs(name)?;

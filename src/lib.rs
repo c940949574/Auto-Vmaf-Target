@@ -40,16 +40,16 @@ pub use docs::{DOC_NAMES, EncoderDoc, encoder_doc};
 #[cfg(test)]
 mod tests {
     use crate::*;
-    use anyhow::{Context, Result, anyhow, bail};
-    use serde::Deserialize;
-    use std::collections::HashMap;
+    
+    
+    
     use std::fs;
-    use std::io::{BufRead, BufReader, Read};
+    
     use std::path::{Path, PathBuf};
-    use std::process::{Command, Output, Stdio};
-    use std::sync::{Arc, Mutex};
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-    use std::time::{Duration, Instant};
+    
+    
+    
+    
 
     #[test]
     fn test_clamp_measure_sec() {
@@ -71,6 +71,9 @@ mod tests {
                 set_temp_root(None);
             }
         }
+        let _lock = crate::sys::TEMP_ROOT_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let _guard = RootGuard; // panic 时也恢复全局，不污染同进程其它测试
         let base = std::env::temp_dir().join(format!("avt_temp_root_t{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
