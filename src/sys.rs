@@ -128,46 +128,36 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_stale_temp_dirs_only_touches_avt_dirs() {
+    fn test_clean_stale_temp_dirs() {
         let _lock = TEMP_ROOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _guard = RootGuard;
-        let base = sandbox("only");
+        let base = sandbox("all");
+
         let doomed = base.join("avt_orphan");
         let keep_named = base.join("other_dir");
-        std::fs::create_dir_all(&doomed).unwrap();
-        std::fs::create_dir_all(&keep_named).unwrap();
+        let fresh = base.join("avt_fresh");
+        for d in [&doomed, &keep_named, &fresh] {
+            std::fs::create_dir_all(d).unwrap();
+        }
         std::fs::write(doomed.join("x.part"), b"junk").unwrap();
 
-        // 阈值为 0：所有 avt_ 目录都算过期
-        let removed = clean_stale_temp_dirs(std::time::Duration::ZERO);
-        assert_eq!(removed, 1, "只应删掉 avt_ 前缀目录");
+        // 阈值极大：刚建的目录不该被删
+        assert_eq!(
+            clean_stale_temp_dirs(std::time::Duration::from_secs(u32::MAX as u64)),
+            0,
+            "未超过阈值的目录不应删除"
+        );
+
+        // 阈值为 0：只删 avt_ 前缀的目录
+        assert_eq!(clean_stale_temp_dirs(std::time::Duration::ZERO), 2);
         assert!(!doomed.exists(), "过期 avt_ 目录应被删除");
+        assert!(!fresh.exists(), "超过阈值的 avt_ 目录应被删除");
         assert!(keep_named.exists(), "非 avt_ 目录不能碰");
 
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_clean_stale_temp_dirs_respects_age() {
-        let _lock = TEMP_ROOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = RootGuard;
-        let base = sandbox("age");
-        let fresh = base.join("avt_fresh");
-        std::fs::create_dir_all(&fresh).unwrap();
-
-        // 阈值极大：刚建的目录不该被删
-        let removed = clean_stale_temp_dirs(std::time::Duration::from_secs(u32::MAX as u64));
-        assert_eq!(removed, 0, "未超过阈值的目录不应删除");
-        assert!(fresh.exists());
-
-        let _ = std::fs::remove_dir_all(&base);
-    }
-
-    #[test]
-    fn test_clean_stale_temp_dirs_missing_root_is_silent() {
-        let _lock = TEMP_ROOT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let _guard = RootGuard;
+        // 根目录不存在时静默返回 0，不 panic
         set_temp_root(Some(PathBuf::from("Z:/avt_no_such_root_4f2c")));
         assert_eq!(clean_stale_temp_dirs(std::time::Duration::ZERO), 0);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

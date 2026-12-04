@@ -83,20 +83,18 @@ mod tests {
     }
 
     #[test]
-    fn test_probe_executable_missing_file() {
-        let p = std::env::temp_dir().join("avt_no_such_ffmpeg_9d3f.exe");
-        let _ = fs::remove_file(&p);
-        let e = probe_executable(&p).expect_err("不存在的路径必须报错");
+    fn test_probe_executable_rejects_unrunnable() {
+        // 不存在的路径
+        let missing = std::env::temp_dir().join("avt_no_such_ffmpeg_9d3f.exe");
+        let _ = fs::remove_file(&missing);
+        let e = probe_executable(&missing).expect_err("不存在的路径必须报错");
         let msg = format!("{e:#}");
         assert!(msg.contains("无法启动"), "错误应说明启动失败: {msg}");
         assert!(
             msg.contains("avt_no_such_ffmpeg_9d3f"),
             "错误应带路径: {msg}"
         );
-    }
 
-    #[test]
-    fn test_probe_executable_not_runnable() {
         // 存在但不是有效可执行文件：Windows 报不是有效 Win32 应用，Unix 报无执行权限
         let dir = std::env::temp_dir().join(format!("avt_badexe_t{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
@@ -109,17 +107,14 @@ mod tests {
         );
         let _ = fs::remove_dir_all(&dir);
     }
-
     #[test]
-    fn test_find_ffmpeg_explicit_missing() {
-        let p = std::env::temp_dir().join("avt_missing_ffmpeg_7c1a.exe");
-        let _ = fs::remove_file(&p);
-        let e = find_ffmpeg(Some(&p)).expect_err("不存在的 --ffmpeg 必须报错");
+    fn test_find_ffmpeg_reports_reason() {
+        // 路径不存在
+        let missing = std::env::temp_dir().join("avt_missing_ffmpeg_7c1a.exe");
+        let _ = fs::remove_file(&missing);
+        let e = find_ffmpeg(Some(&missing)).expect_err("不存在的 --ffmpeg 必须报错");
         assert!(format!("{e:#}").contains("不存在"));
-    }
 
-    #[test]
-    fn test_find_ffmpeg_explicit_broken_reports_reason() {
         // 关键回归：文件存在但跑不起来时，报错必须点明是「无法运行」，
         // 旧实现会一路静默跳过、最后只说「找不到 ffmpeg」。
         let dir = std::env::temp_dir().join(format!("avt_brokenff_t{}", std::process::id()));
@@ -135,17 +130,111 @@ mod tests {
         let msg = format!("{e:#}");
         assert!(msg.contains("无法运行"), "应列出损坏候选: {msg}");
         assert!(msg.contains(&*p.display().to_string()), "应带出路径: {msg}");
+
+        // preflight 只诊断、不 panic
+        let pf = preflight(Some(&missing));
+        assert!(!pf.ok());
+        assert!(pf.ffmpeg.is_none() && pf.ffprobe.is_none());
+        assert!(pf.error.as_deref().unwrap_or_default().contains("不存在"));
+
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn test_preflight_reports_error_without_panicking() {
-        let p = std::env::temp_dir().join("avt_preflight_missing_2b8e.exe");
-        let _ = fs::remove_file(&p);
-        let pf = preflight(Some(&p));
-        assert!(!pf.ok());
-        assert!(pf.ffmpeg.is_none() && pf.ffprobe.is_none());
-        assert!(pf.error.as_deref().unwrap_or_default().contains("不存在"));
+    fn test_bitrate_grid_invariants() {
+        // 分档：<1000 用 25，1–5k 用 50，5k+ 用 100
+        assert_eq!(MIN_BITRATE_STEP_KBPS, 25);
+        assert_eq!(bitrate_step_kbps(100), 25);
+        assert_eq!(bitrate_step_kbps(999), 25);
+        assert_eq!(bitrate_step_kbps(1000), 50);
+        assert_eq!(bitrate_step_kbps(3072), 50);
+        assert_eq!(bitrate_step_kbps(4999), 50);
+        assert_eq!(bitrate_step_kbps(5000), 100);
+        assert_eq!(bitrate_step_kbps(8000), 100);
+
+        // 探测偏移：3% 向上取整到当前量级网格，至少一格
+        assert_eq!(probe_offset(400), 25); // 12 → 25
+        assert_eq!(probe_offset(800), 25); // 24 → 25
+        assert_eq!(probe_offset(1000), 50); // 30 → 50（50 档）
+        assert_eq!(probe_offset(2000), 100); // 60 → 100
+        assert_eq!(probe_offset(3072), 100); // 92 → 100，不再是 25 级细碎步进
+        assert_eq!(probe_offset(5000), 200); // 150 → 200（100 档）
+
+        // 向下对齐：不足一格也不会给 0 码率
+        assert_eq!(snap_kbps(668), 650); // <1000：25 一格
+        assert_eq!(snap_kbps(434), 425);
+        assert_eq!(snap_kbps(551), 550);
+        assert_eq!(snap_kbps(25), 25);
+        assert_eq!(snap_kbps(1), 25);
+        assert_eq!(snap_kbps(1001), 1000); // 50 档
+        assert_eq!(snap_kbps(3072), 3050); // 50 档
+        assert_eq!(snap_kbps(5001), 5000); // 100 档
+        assert_eq!(snap_kbps(8073), 8000); // 100 档
+
+        // 不变量：偏移与对齐结果永远落在各自量级的网格上
+        for k in [
+            1, 24, 25, 26, 99, 100, 333, 668, 999, 1000, 1501, 3072, 4321, 4999, 5000, 8000, 8073,
+            9999,
+        ] {
+            assert_eq!(
+                probe_offset(k) % bitrate_step_kbps(k),
+                0,
+                "probe_offset({k}) 不在网格上"
+            );
+            let snapped = snap_kbps(k);
+            assert_eq!(
+                snapped % bitrate_step_kbps(snapped),
+                0,
+                "snap_kbps({k}) 未对齐"
+            );
+        }
+
+        // 码率计划的上限/候选点全部落在对应量级的网格上（即使原片 75% 不整除）
+        let mut cfg = test_cfg();
+        let meta = Meta {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            duration: 60.0,
+            bitrate_kbps: Some(4096), // 75% = 3072，50 档向下对齐到 3050
+        };
+        let plan = bitrate_plan(&cfg, &meta).unwrap();
+        assert_eq!(plan.cap, 3050);
+        assert_eq!(plan.cap % bitrate_step_kbps(plan.cap), 0);
+        for r in &plan.rates {
+            assert_eq!(*r % bitrate_step_kbps(*r), 0, "候选码率 {r} 未对齐");
+        }
+        cfg.bitrate_min = Some(337); // 显式下限也不整除
+        let plan = bitrate_plan(&cfg, &meta).unwrap();
+        assert_eq!(plan.floor % bitrate_step_kbps(plan.floor), 0);
+    }
+
+    #[test]
+    fn test_chroma_weighted_average() {
+        // combine_psnr：三分量相同 → 等于分量本身
+        let v = combine_psnr(Some(40.0), Some(40.0), Some(40.0)).unwrap();
+        assert!((v - 40.0).abs() < 1e-6, "实际 {v}");
+        // 只有 Y 时退回亮度 PSNR
+        assert_eq!(combine_psnr(Some(38.5), None, None), Some(38.5));
+        // Y 好、色度差 → 结果被 4:1:1 权重拉住，落在两者之间
+        let v = combine_psnr(Some(45.0), Some(35.0), Some(35.0)).unwrap();
+        assert!(v > 35.0 && v < 45.0, "实际 {v}");
+        assert_eq!(combine_psnr(None, None, None), None);
+
+        // parse_ssim：按帧取 All 列平均
+        let dir = std::env::temp_dir().join(format!("ssim_t{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let f = dir.join("s.log");
+        std::fs::write(
+            &f,
+            "n:1 Y:0.990 U:0.985 V:0.980 All:0.985 (18.2)\n\
+             n:2 Y:0.950 U:0.945 V:0.940 All:0.955 (13.4)\n",
+        )
+        .unwrap();
+        let v = parse_ssim(&f).unwrap();
+        assert!((v - 0.970).abs() < 1e-9, "应为 (0.985+0.955)/2，实际 {v}");
+        let _ = std::fs::remove_file(&f);
+        let _ = std::fs::remove_dir(&dir);
     }
 
     #[test]
@@ -569,67 +658,6 @@ mod tests {
     }
 
     #[test]
-    fn test_probe_offset_rounds_up_to_tier_grid() {
-        // 3% 向上取整到当前量级网格，至少一格
-        assert_eq!(probe_offset(400), 25); // 12 → 25
-        assert_eq!(probe_offset(800), 25); // 24 → 25
-        assert_eq!(probe_offset(1000), 50); // 30 → 50（50 档）
-        assert_eq!(probe_offset(2000), 100); // 60 → 100
-        assert_eq!(probe_offset(3072), 100); // 92 → 100，不再是 25 级细碎步进
-        assert_eq!(probe_offset(5000), 200); // 150 → 200（100 档）
-        for k in [25, 100, 333, 668, 1000, 3072, 4321, 5000, 8000] {
-            let step = bitrate_step_kbps(k);
-            assert_eq!(
-                probe_offset(k) % step,
-                0,
-                "probe_offset({k}) 不在 {step} 网格上"
-            );
-        }
-    }
-
-    #[test]
-    fn test_snap_kbps_tiered_grid() {
-        assert_eq!(snap_kbps(668), 650); // <1000：25 一格
-        assert_eq!(snap_kbps(434), 425);
-        assert_eq!(snap_kbps(551), 550);
-        assert_eq!(snap_kbps(25), 25);
-        assert_eq!(snap_kbps(1), 25); // 不会给出 0 码率
-        assert_eq!(snap_kbps(1001), 1000); // 50 档
-        assert_eq!(snap_kbps(3072), 3050); // 50 档
-        assert_eq!(snap_kbps(5001), 5000); // 100 档
-        assert_eq!(snap_kbps(8073), 8000); // 100 档
-        for k in [
-            1, 24, 25, 26, 99, 100, 668, 999, 1000, 1501, 3072, 4999, 5000, 8073, 9999,
-        ] {
-            let snapped = snap_kbps(k);
-            assert_eq!(
-                snapped % bitrate_step_kbps(snapped),
-                0,
-                "snap_kbps({k}) 未对齐"
-            );
-        }
-
-        // 码率计划的上限/候选点全部落在对应量级的网格上（即使原片 75% 不整除）
-        let mut cfg = test_cfg();
-        let meta = Meta {
-            width: 1920,
-            height: 1080,
-            fps: 30.0,
-            duration: 60.0,
-            bitrate_kbps: Some(4096), // 75% = 3072，50 档向下对齐到 3050
-        };
-        let plan = bitrate_plan(&cfg, &meta).unwrap();
-        assert_eq!(plan.cap, 3050);
-        assert_eq!(plan.cap % bitrate_step_kbps(plan.cap), 0);
-        for r in &plan.rates {
-            assert_eq!(*r % bitrate_step_kbps(*r), 0, "候选码率 {r} 未对齐");
-        }
-        cfg.bitrate_min = Some(337); // 显式下限也不整除
-        let plan = bitrate_plan(&cfg, &meta).unwrap();
-        assert_eq!(plan.floor % bitrate_step_kbps(plan.floor), 0);
-    }
-
-    #[test]
     fn test_random_seed_rules() {
         // 非 0 原样透传（可复现）
         assert_eq!(resolve_seed(7), 7);
@@ -705,36 +733,6 @@ mod tests {
         assert!((v - 50.0).abs() < 1e-6, "应为 (4*60+30+30)/6=50，实际 {v}");
         let _ = std::fs::remove_file(&f);
         let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn test_parse_ssim() {
-        let dir = std::env::temp_dir().join(format!("ssim_t{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&dir);
-        let f = dir.join("s.log");
-        std::fs::write(
-            &f,
-            "n:1 Y:0.990 U:0.985 V:0.980 All:0.985 (18.2)\n\
-             n:2 Y:0.950 U:0.945 V:0.940 All:0.955 (13.4)\n",
-        )
-        .unwrap();
-        let v = parse_ssim(&f).unwrap();
-        assert!((v - 0.970).abs() < 1e-9, "应为 (0.985+0.955)/2，实际 {v}");
-        let _ = std::fs::remove_file(&f);
-        let _ = std::fs::remove_dir(&dir);
-    }
-
-    #[test]
-    fn test_combine_psnr() {
-        // 三个分量相同时，加权平均等于分量本身
-        let v = combine_psnr(Some(40.0), Some(40.0), Some(40.0)).unwrap();
-        assert!((v - 40.0).abs() < 1e-6, "实际 {v}");
-        // 只有 Y 时退回亮度 PSNR
-        assert_eq!(combine_psnr(Some(38.5), None, None), Some(38.5));
-        // Y 好、色度差 → 结果被 4:1:1 权重拉住，落在两者之间
-        let v = combine_psnr(Some(45.0), Some(35.0), Some(35.0)).unwrap();
-        assert!(v > 35.0 && v < 45.0, "实际 {v}");
-        assert_eq!(combine_psnr(None, None, None), None);
     }
 
     #[test]

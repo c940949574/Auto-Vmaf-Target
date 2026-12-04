@@ -140,16 +140,20 @@ mod eta_tests {
     use super::encode_eta_text;
 
     #[test]
-    fn estimates_remaining_after_one_percent() {
+    fn test_eta_estimation() {
         // 已用 60 秒、进度 50% → 总 120 秒，剩 60 秒
         assert_eq!(
             encode_eta_text(60.0, 0.5),
             "已用 00:01:00（剩 00:01:00）/ 预计 00:02:00"
         );
+        // 超过 1 小时要进位到 hh
+        let text = encode_eta_text(3600.0, 0.5);
+        assert!(text.contains("已用 01:00:00"), "{text}");
+        assert!(text.contains("预计 02:00:00"), "{text}");
     }
 
     #[test]
-    fn holds_estimate_near_start() {
+    fn test_eta_edges() {
         // 进度 ≤ 1% 只报已用，不给假数字
         assert_eq!(encode_eta_text(3.0, 0.0), "已用 00:00:03（估算中…）");
         assert_eq!(encode_eta_text(3.0, 0.01), "已用 00:00:03（估算中…）");
@@ -157,23 +161,11 @@ mod eta_tests {
             encode_eta_text(3.0, 0.02),
             "已用 00:00:03（剩 00:02:27）/ 预计 00:02:30"
         );
-    }
-
-    #[test]
-    fn clamps_overflow_and_negative() {
         // 进度 >100% 时剩余不能为负
         let text = encode_eta_text(100.0, 1.2);
         assert!(text.contains("剩 00:00:00"), "溢出时剩余应为 0: {text}");
         // 负的已用时间按 0 处理
         assert_eq!(encode_eta_text(-5.0, 0.0), "已用 00:00:00（估算中…）");
-    }
-
-    #[test]
-    fn formats_hours() {
-        // 超过 1 小时要进位到 hh
-        let text = encode_eta_text(3600.0, 0.5);
-        assert!(text.contains("已用 01:00:00"), "{text}");
-        assert!(text.contains("预计 02:00:00"), "{text}");
     }
 }
 

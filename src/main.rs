@@ -839,14 +839,24 @@ mod args_tests {
     }
 
     #[test]
-    fn test_temp_dir_and_ffmpeg_extra() {
+    fn test_path_options() {
         let a = parse(&[
+            "--input-dir",
+            "D:/clips",
             "--temp-dir",
             "D:/VideoTemp",
+            "--out",
+            "result.csv",
+            "--full-out",
+            "D:/out.mkv",
             "--ffmpeg-extra",
             "-x264-params keyint=30:min-keyint=30",
         ]);
+        assert_eq!(a.input_dir, Some(PathBuf::from("D:/clips")));
         assert_eq!(a.temp_dir, Some(PathBuf::from("D:/VideoTemp")));
+        assert_eq!(a.out, Some(PathBuf::from("result.csv")));
+        assert_eq!(a.full_out, Some(PathBuf::from("D:/out.mkv")));
+        // 以 '-' 开头的值也要能原样收下（clap 默认会当成未知选项）
         assert_eq!(a.ffmpeg_extra, "-x264-params keyint=30:min-keyint=30");
     }
 
@@ -876,20 +886,5 @@ mod args_tests {
         assert_eq!(a.audio_target, "both");
         assert_eq!(a.audio_kbps, Some(96));
         assert_eq!(a.full_audio_kbps, Some(75));
-    }
-
-    #[test]
-    fn test_input_dir_and_out_paths() {
-        let a = parse(&[
-            "--input-dir",
-            "D:/clips",
-            "--out",
-            "result.csv",
-            "--full-out",
-            "D:/out.mkv",
-        ]);
-        assert_eq!(a.input_dir, Some(PathBuf::from("D:/clips")));
-        assert_eq!(a.out, Some(PathBuf::from("result.csv")));
-        assert_eq!(a.full_out, Some(PathBuf::from("D:/out.mkv")));
     }
 }
