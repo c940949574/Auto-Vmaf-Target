@@ -144,7 +144,11 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     full_skip: u32,
 
-    /// 整片测量时长上限（秒，默认 600 = 前 10 分钟；0 = 整片全测）
+    /// 整片测量起始时间（秒，默认 0 = 从头）
+    #[arg(long, default_value_t = 0.0)]
+    full_measure_start: f64,
+
+    /// 整片测量时长上限（秒，默认 600 = 前 10 分钟；0 = 测到片尾）
     #[arg(long, default_value_t = 600.0)]
     full_measure_sec: f64,
 
@@ -402,6 +406,11 @@ fn main() -> Result<()> {
             },
             target: autovmaftarget::TargetMetric::Vmaf,
             clip_skip: args.clip_skip,
+            full_measure_start: if args.full_measure_start > 0.0 {
+                Some(args.full_measure_start)
+            } else {
+                None
+            },
             full_measure_sec: if args.full_measure_sec > 0.0 {
                 Some(args.full_measure_sec)
             } else {
@@ -549,6 +558,11 @@ fn main() -> Result<()> {
         metrics,
         target,
         clip_skip: args.clip_skip,
+        full_measure_start: if args.full_measure_start > 0.0 {
+            Some(args.full_measure_start)
+        } else {
+            None
+        },
         full_measure_sec: if args.full_measure_sec > 0.0 {
             Some(args.full_measure_sec)
         } else {

@@ -79,6 +79,9 @@ struct GuiPrefs {
     /// 码率上限表达式（新），优先于 bitrate_max；空串时从旧字段迁移
     bitrate_max_expr: String,
     full_skip: u32,
+    /// 全片测量起始时间（秒）；0 = 从头
+    #[serde(default = "default_full_measure_start")]
+    full_measure_start: f64,
     /// 全片测量时长上限（秒）；0 = 整片全测
     #[serde(default = "default_full_measure_sec")]
     full_measure_sec: f64,
@@ -101,6 +104,7 @@ struct GuiPrefs {
 
 fn default_cap_fallback() -> bool { true }
 fn default_full_measure_sec() -> f64 { 600.0 }
+fn default_full_measure_start() -> f64 { 0.0 }
 
 #[cfg(test)]
 mod stamp_tests {
@@ -234,6 +238,7 @@ impl Default for GuiPrefs {
             bitrate_max: 0,
             bitrate_max_expr: String::new(),
             full_skip: 10,
+            full_measure_start: 0.0,
             full_measure_sec: 600.0,
             full_keep: true,
             auto_full: false,
@@ -287,6 +292,7 @@ impl GuiPrefs {
             bitrate_max: app.bitrate_max_expr.parse::<u32>().unwrap_or(0),
             bitrate_max_expr: app.bitrate_max_expr.clone(),
             full_skip: app.full_skip,
+            full_measure_start: app.full_measure_start,
             full_measure_sec: app.full_measure_sec,
             full_keep: app.full_keep,
             auto_full: app.auto_full,
@@ -326,6 +332,7 @@ impl GuiPrefs {
         self.clip_skip = self.clip_skip.clamp(1, 60);
         self.max_iter = self.max_iter.clamp(1, 30);
         self.full_skip = self.full_skip.clamp(1, 60);
+        self.full_measure_start = self.full_measure_start.clamp(0.0, 86_400.0);
         self.full_measure_sec = self.full_measure_sec.clamp(0.0, 86_400.0);
         self.random_clips = self.random_clips.min(100);
         self.audio_seconds = self.audio_seconds.clamp(5.0, 120.0);
@@ -426,6 +433,8 @@ pub struct App {
     rows: Vec<Row>,
     full_kbps: u32,
     full_skip: u32,
+    /// 全片测量起始时间（秒）；0 = 从头
+    full_measure_start: f64,
     /// 全片测量时长上限（秒）；0 = 整片全测
     full_measure_sec: f64,
     /// 整片输出目录；None = 源视频所在目录
@@ -812,6 +821,7 @@ impl App {
             rows: Vec::new(),
             full_kbps: 0,
             full_skip: prefs.full_skip,
+            full_measure_start: prefs.full_measure_start,
             full_measure_sec: prefs.full_measure_sec,
             full_out_dir: prefs.full_out_dir.clone(),
             full_keep: prefs.full_keep,
@@ -894,6 +904,7 @@ impl App {
             p.bitrate_max_expr.clone()
         };
         self.full_skip = p.full_skip;
+        self.full_measure_start = p.full_measure_start;
         self.full_measure_sec = p.full_measure_sec;
         self.full_keep = p.full_keep;
         self.auto_full = p.auto_full;
@@ -1141,6 +1152,11 @@ impl App {
             },
             target: self.target,
             clip_skip: self.clip_skip.max(1),
+            full_measure_start: if self.full_measure_start > 0.0 {
+                Some(self.full_measure_start)
+            } else {
+                None
+            },
             full_measure_sec: if self.full_measure_sec > 0.0 {
                 Some(self.full_measure_sec)
             } else {
@@ -1312,15 +1328,21 @@ impl App {
         self.partial_out = None;
         self.full_measuring = true;
         self.full_report = None;
-        let sec_note = if cfg.full_measure_sec.map(|s| s > 0.0).unwrap_or(false) {
-            format!("，取前 {:.0}s", cfg.full_measure_sec.unwrap())
+        let start_note = if cfg.full_measure_start.map(|s| s > 0.0).unwrap_or(false) {
+            format!("从第 {:.0}s 起，", cfg.full_measure_start.unwrap())
         } else {
-            "，整片全测".into()
+            String::new()
+        };
+        let sec_note = if cfg.full_measure_sec.map(|s| s > 0.0).unwrap_or(false) {
+            format!("测前 {:.0}s", cfg.full_measure_sec.unwrap())
+        } else {
+            "整片全测".into()
         };
         self.log.push(format!(
-            "开始全片测量：{}（每 {} 帧取 1 帧{}）",
+            "开始全片测量：{}（每 {} 帧取 1 帧，{}{}）",
             out.display(),
             skip,
+            start_note,
             sec_note
         ));
 
@@ -1500,6 +1522,11 @@ impl App {
                 },
                 target: TargetMetric::Vmaf,
                 clip_skip: self.clip_skip.max(1),
+                full_measure_start: if self.full_measure_start > 0.0 {
+                    Some(self.full_measure_start)
+                } else {
+                    None
+                },
                 full_measure_sec: if self.full_measure_sec > 0.0 {
                     Some(self.full_measure_sec)
                 } else {
@@ -2645,7 +2672,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("全片处理").strong());
             ui.label(
                 egui::RichText::new(
-                    "按下面的码率压整片，再测 VMAF/PSNR（抽样每 10 帧取 1 帧，默认只测前 600s；设 0 测全片）",
+                    "按下面的码率压整片，再测 VMAF/PSNR（抽样每 10 帧取 1 帧，默认从第 0s 起测 600s；时长设 0 测到片尾）",
                 )
                 .small()
                 .weak(),
@@ -2674,7 +2701,18 @@ impl eframe::App for App {
                         .range(1..=60)
                         .suffix(" 帧取 1"),
                 );
-                ui.label("测量时长");
+                ui.label("起点");
+                ui.add(
+                    egui::DragValue::new(&mut self.full_measure_start)
+                        .range(0.0..=86_400.0)
+                        .speed(10.0)
+                        .suffix(" s"),
+                )
+                .on_hover_text(
+                    "全片测量从第 N 秒开始（默认 0 = 从头）；原片和成品同步 seek，帧仍对齐。\
+                     只影响测量，不影响压缩。",
+                );
+                ui.label("时长");
                 ui.add(
                     egui::DragValue::new(&mut self.full_measure_sec)
                         .range(0.0..=86_400.0)
@@ -2682,8 +2720,8 @@ impl eframe::App for App {
                         .suffix(" s"),
                 )
                 .on_hover_text(
-                    "全片测量时取前 N 秒（默认 600s = 10 分钟）；长片全量比较太慢。\
-                     设 0 = 整片全测，不限时长。只影响测量，不影响压缩。",
+                    "从起点开始最多测 N 秒（默认 600s = 10 分钟）；长片全量比较太慢。\
+                     设 0 = 测到片尾。只影响测量，不影响压缩。",
                 );
                 // 压缩按钮固定在「全片处理」区，文案随处理目标变化
                 match self.audio_target {

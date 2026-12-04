@@ -349,6 +349,8 @@ pub struct SearchConfig {
     pub target: TargetMetric,
     /// 片段测量抽样：每 N 帧比 1 帧（1 = 逐帧）；影响所测 VMAF 数值，默认 1
     pub clip_skip: u32,
+    /// 全片测量起始时间（秒）；None / Some(0) = 从头开始
+    pub full_measure_start: Option<f64>,
     /// 全片测量时长上限（秒）；None = 整片全测，Some(600) = 只取前 10 分钟
     pub full_measure_sec: Option<f64>,
     /// 随机片段采样；设置后忽略 `at` / `center`
@@ -2131,14 +2133,18 @@ pub fn full_measure_only(
         0
     };
     let kbps = kbps.unwrap_or(actual_kbps);
+    let start = cfg.full_measure_start.unwrap_or(0.0).max(0.0);
     let limit = cfg.full_measure_sec.unwrap_or(FULL_MEASURE_MAX_SECONDS);
-    let measure_sec = clamp_measure_sec(meta.duration, Some(limit));
+    // 时长上限从 start 之后算：从第 N 秒开始最多再测 limit 秒，且不超过片尾
+    let avail = (meta.duration - start).max(0.0);
+    let measure_sec = clamp_measure_sec(avail, Some(limit));
     log(&format!(
-        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧，取前 {:.0}s / 全长 {:.0}s）…",
+        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧，从第 {:.0}s 起测 {:.0}s / 全长 {:.0}s）…",
         out.display(),
         out_bytes as f64 / 1_048_576.0,
         actual_kbps,
         skip.max(1),
+        start,
         measure_sec,
         meta.duration
     ));
@@ -2151,6 +2157,7 @@ pub fn full_measure_only(
         ssim: cfg.metrics.ssim,
     };
     let measure_limit = if limit > 0.0 { Some(limit) } else { None };
+    let measure_start = if start > 0.0 { Some(start) } else { None };
     let (score, frames) = measure_full(
         &cfg.ffmpeg,
         &cfg.input,
@@ -2162,6 +2169,7 @@ pub fn full_measure_only(
         metrics,
         skip,
         measure_limit,
+        measure_start,
     )?;
     log(&format!("全片得分：{}（{} 帧）", score.summary(), frames));
     Ok(FullReport {
@@ -2201,6 +2209,7 @@ pub fn measure_quality(
         metrics,
         skip.max(1),
         None,
+        None,
     )
     .map(|(s, _)| s)
 }
@@ -2219,7 +2228,7 @@ fn clamp_measure_sec(duration: f64, limit: Option<f64>) -> f64 {
 }
 
 /// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
-/// `max_seconds = None` 表示整片全测。
+/// `max_seconds = None` 表示整片全测；`start_seconds` 为起始时间（None/0 = 从头）。
 #[allow(clippy::too_many_arguments)]
 pub fn measure_full(
     ffmpeg: &Path,
@@ -2232,6 +2241,7 @@ pub fn measure_full(
     metrics: MetricSet,
     skip: u32,
     max_seconds: Option<f64>,
+    start_seconds: Option<f64>,
 ) -> Result<(Score, usize)> {
     measure_impl(
         ffmpeg,
@@ -2244,6 +2254,7 @@ pub fn measure_full(
         metrics,
         skip.max(1),
         max_seconds,
+        start_seconds,
     )
 }
 
@@ -2259,6 +2270,7 @@ fn measure_impl(
     metrics: MetricSet,
     skip: u32,
     max_seconds: Option<f64>,
+    start_seconds: Option<f64>,
 ) -> Result<(Score, usize)> {
     let log_name = format!("vmaf_{tag}.json");
     let x_name = format!("xpsnr_{tag}.log");
@@ -2320,12 +2332,19 @@ fn measure_impl(
         .arg("-nostdin")
         .arg("-loglevel")
         .arg("error");
-    // 全片测量只取开头 10 分钟：两个输入都限制，避免一边先读完导致帧对不齐。
+    // 起始时间与时长上限对两个输入都要施加，避免一边先读完导致帧对不齐。
+    // -ss 放在 -i 前（输入级 seek，快）；setpts=PTS-STARTPTS 会把两边时间戳都归零。
+    if let Some(sec) = start_seconds.filter(|s| *s > 0.0) {
+        cmd.arg("-ss").arg(format!("{sec:.3}"));
+    }
     if let Some(sec) = max_seconds {
         cmd.arg("-t").arg(format!("{sec:.3}"));
     }
     cmd.arg("-i")
         .arg(enc);
+    if let Some(sec) = start_seconds.filter(|s| *s > 0.0) {
+        cmd.arg("-ss").arg(format!("{sec:.3}"));
+    }
     if let Some(sec) = max_seconds {
         cmd.arg("-t").arg(format!("{sec:.3}"));
     }
@@ -3527,6 +3546,7 @@ mod tests {
             },
             target: TargetMetric::Vmaf,
             clip_skip: 1,
+            full_measure_start: None,
             full_measure_sec: Some(FULL_MEASURE_MAX_SECONDS),
             random: None,
             ffmpeg_extra: Vec::new(),
