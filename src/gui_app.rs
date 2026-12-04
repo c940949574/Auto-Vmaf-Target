@@ -79,6 +79,9 @@ struct GuiPrefs {
     /// 码率上限表达式（新），优先于 bitrate_max；空串时从旧字段迁移
     bitrate_max_expr: String,
     full_skip: u32,
+    /// 全片测量时长上限（秒）；0 = 整片全测
+    #[serde(default = "default_full_measure_sec")]
+    full_measure_sec: f64,
     full_keep: bool,
     auto_full: bool,
     /// 旧配置文件没有这个字段，缺省按「开」处理
@@ -97,6 +100,7 @@ struct GuiPrefs {
 }
 
 fn default_cap_fallback() -> bool { true }
+fn default_full_measure_sec() -> f64 { 600.0 }
 
 #[cfg(test)]
 mod stamp_tests {
@@ -230,6 +234,7 @@ impl Default for GuiPrefs {
             bitrate_max: 0,
             bitrate_max_expr: String::new(),
             full_skip: 10,
+            full_measure_sec: 600.0,
             full_keep: true,
             auto_full: false,
             cap_fallback: true,
@@ -282,6 +287,7 @@ impl GuiPrefs {
             bitrate_max: app.bitrate_max_expr.parse::<u32>().unwrap_or(0),
             bitrate_max_expr: app.bitrate_max_expr.clone(),
             full_skip: app.full_skip,
+            full_measure_sec: app.full_measure_sec,
             full_keep: app.full_keep,
             auto_full: app.auto_full,
             cap_fallback: app.cap_fallback,
@@ -320,6 +326,7 @@ impl GuiPrefs {
         self.clip_skip = self.clip_skip.clamp(1, 60);
         self.max_iter = self.max_iter.clamp(1, 30);
         self.full_skip = self.full_skip.clamp(1, 60);
+        self.full_measure_sec = self.full_measure_sec.clamp(0.0, 86_400.0);
         self.random_clips = self.random_clips.min(100);
         self.audio_seconds = self.audio_seconds.clamp(5.0, 120.0);
         if self.audio_force_kbps == 0 {
@@ -419,6 +426,8 @@ pub struct App {
     rows: Vec<Row>,
     full_kbps: u32,
     full_skip: u32,
+    /// 全片测量时长上限（秒）；0 = 整片全测
+    full_measure_sec: f64,
     /// 整片输出目录；None = 源视频所在目录
     full_out_dir: Option<PathBuf>,
     /// 勾选则把压缩成品留在输出目录，不勾则压到临时目录（测完随程序退出清理）
@@ -803,6 +812,7 @@ impl App {
             rows: Vec::new(),
             full_kbps: 0,
             full_skip: prefs.full_skip,
+            full_measure_sec: prefs.full_measure_sec,
             full_out_dir: prefs.full_out_dir.clone(),
             full_keep: prefs.full_keep,
             auto_full: prefs.auto_full,
@@ -884,6 +894,7 @@ impl App {
             p.bitrate_max_expr.clone()
         };
         self.full_skip = p.full_skip;
+        self.full_measure_sec = p.full_measure_sec;
         self.full_keep = p.full_keep;
         self.auto_full = p.auto_full;
         self.cap_fallback = p.cap_fallback;
@@ -1130,6 +1141,11 @@ impl App {
             },
             target: self.target,
             clip_skip: self.clip_skip.max(1),
+            full_measure_sec: if self.full_measure_sec > 0.0 {
+                Some(self.full_measure_sec)
+            } else {
+                None
+            },
             random,
             ffmpeg_extra: crate::split_ffmpeg_args(&self.ffmpeg_extra),
             use_curve: self.use_curve,
@@ -1296,10 +1312,16 @@ impl App {
         self.partial_out = None;
         self.full_measuring = true;
         self.full_report = None;
+        let sec_note = if cfg.full_measure_sec.map(|s| s > 0.0).unwrap_or(false) {
+            format!("，取前 {:.0}s", cfg.full_measure_sec.unwrap())
+        } else {
+            "，整片全测".into()
+        };
         self.log.push(format!(
-            "开始全片测量：{}（每 {} 帧取 1 帧）",
+            "开始全片测量：{}（每 {} 帧取 1 帧{}）",
             out.display(),
-            skip
+            skip,
+            sec_note
         ));
 
         let tx = self.tx.clone();
@@ -1478,6 +1500,11 @@ impl App {
                 },
                 target: TargetMetric::Vmaf,
                 clip_skip: self.clip_skip.max(1),
+                full_measure_sec: if self.full_measure_sec > 0.0 {
+                    Some(self.full_measure_sec)
+                } else {
+                    None
+                },
                 random: None,
                 ffmpeg_extra: crate::split_ffmpeg_args(&self.ffmpeg_extra),
                 use_curve: self.use_curve,
@@ -2618,7 +2645,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("全片处理").strong());
             ui.label(
                 egui::RichText::new(
-                    "按下面的码率压整片，再对整片测 VMAF/PSNR（抽样测量，默认每 10 帧取 1 帧）",
+                    "按下面的码率压整片，再测 VMAF/PSNR（抽样每 10 帧取 1 帧，默认只测前 600s；设 0 测全片）",
                 )
                 .small()
                 .weak(),
@@ -2646,6 +2673,17 @@ impl eframe::App for App {
                     egui::DragValue::new(&mut self.full_skip)
                         .range(1..=60)
                         .suffix(" 帧取 1"),
+                );
+                ui.label("测量时长");
+                ui.add(
+                    egui::DragValue::new(&mut self.full_measure_sec)
+                        .range(0.0..=86_400.0)
+                        .speed(10.0)
+                        .suffix(" s"),
+                )
+                .on_hover_text(
+                    "全片测量时取前 N 秒（默认 600s = 10 分钟）；长片全量比较太慢。\
+                     设 0 = 整片全测，不限时长。只影响测量，不影响压缩。",
                 );
                 // 压缩按钮固定在「全片处理」区，文案随处理目标变化
                 match self.audio_target {

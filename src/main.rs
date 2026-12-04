@@ -144,6 +144,10 @@ struct Args {
     #[arg(long, default_value_t = 10)]
     full_skip: u32,
 
+    /// 整片测量时长上限（秒，默认 600 = 前 10 分钟；0 = 整片全测）
+    #[arg(long, default_value_t = 600.0)]
+    full_measure_sec: f64,
+
     /// 只打印采样计划，不执行
     #[arg(long)]
     dry_run: bool,
@@ -398,6 +402,11 @@ fn main() -> Result<()> {
             },
             target: autovmaftarget::TargetMetric::Vmaf,
             clip_skip: args.clip_skip,
+            full_measure_sec: if args.full_measure_sec > 0.0 {
+                Some(args.full_measure_sec)
+            } else {
+                None
+            },
             random: None,
             ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),
             use_curve: !args.binary,
@@ -540,6 +549,11 @@ fn main() -> Result<()> {
         metrics,
         target,
         clip_skip: args.clip_skip,
+        full_measure_sec: if args.full_measure_sec > 0.0 {
+            Some(args.full_measure_sec)
+        } else {
+            None
+        },
         random: (args.random_clips > 0)
             .then(|| autovmaftarget::RandomClips::new(args.random_clips, args.seed)),
         ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),

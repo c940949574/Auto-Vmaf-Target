@@ -349,6 +349,8 @@ pub struct SearchConfig {
     pub target: TargetMetric,
     /// 片段测量抽样：每 N 帧比 1 帧（1 = 逐帧）；影响所测 VMAF 数值，默认 1
     pub clip_skip: u32,
+    /// 全片测量时长上限（秒）；None = 整片全测，Some(600) = 只取前 10 分钟
+    pub full_measure_sec: Option<f64>,
     /// 随机片段采样；设置后忽略 `at` / `center`
     pub random: Option<RandomClips>,
     /// 自定义 ffmpeg 参数（原样追加到编码命令的 tuning/rc 之后，可覆盖默认编码参数）
@@ -2129,14 +2131,16 @@ pub fn full_measure_only(
         0
     };
     let kbps = kbps.unwrap_or(actual_kbps);
-    let measure_sec = meta.duration.min(FULL_MEASURE_MAX_SECONDS);
+    let limit = cfg.full_measure_sec.unwrap_or(FULL_MEASURE_MAX_SECONDS);
+    let measure_sec = clamp_measure_sec(meta.duration, Some(limit));
     log(&format!(
-        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧，取前 {:.0}s）…",
+        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧，取前 {:.0}s / 全长 {:.0}s）…",
         out.display(),
         out_bytes as f64 / 1_048_576.0,
         actual_kbps,
         skip.max(1),
-        measure_sec
+        measure_sec,
+        meta.duration
     ));
 
     let work = tempfile::tempdir().context("创建临时目录失败")?;
@@ -2146,6 +2150,7 @@ pub fn full_measure_only(
         psnr: true,
         ssim: cfg.metrics.ssim,
     };
+    let measure_limit = if limit > 0.0 { Some(limit) } else { None };
     let (score, frames) = measure_full(
         &cfg.ffmpeg,
         &cfg.input,
@@ -2156,6 +2161,7 @@ pub fn full_measure_only(
         &cfg.model,
         metrics,
         skip,
+        measure_limit,
     )?;
     log(&format!("全片得分：{}（{} 帧）", score.summary(), frames));
     Ok(FullReport {
@@ -2199,12 +2205,22 @@ pub fn measure_quality(
     .map(|(s, _)| s)
 }
 
-/// 全片测量最长只测 600 秒（10 分钟）：长片全量比较太慢，取开头 10 分钟足够代表整体质量。
+/// 全片测量默认时长上限 600 秒（10 分钟）：长片全量比较太慢，取开头 10 分钟足够代表整体质量。
+/// 用户可通过 SearchConfig::full_measure_sec 覆盖（GUI/CLI 均可设 0 = 整片全测）。
 pub const FULL_MEASURE_MAX_SECONDS: f64 = 600.0;
 
-/// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
-#[allow(clippy::too_many_arguments)]
+/// 按用户设置的时长上限算出实际测量秒数。
+/// `limit <= 0.0` 或 `None` 表示不限时长（取原长）；上限大于原长时也取原长。
+fn clamp_measure_sec(duration: f64, limit: Option<f64>) -> f64 {
+    match limit {
+        Some(s) if s > 0.0 => duration.min(s),
+        _ => duration,
+    }
+}
 
+/// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
+/// `max_seconds = None` 表示整片全测。
+#[allow(clippy::too_many_arguments)]
 pub fn measure_full(
     ffmpeg: &Path,
     src: &Path,
@@ -2215,6 +2231,7 @@ pub fn measure_full(
     model: &str,
     metrics: MetricSet,
     skip: u32,
+    max_seconds: Option<f64>,
 ) -> Result<(Score, usize)> {
     measure_impl(
         ffmpeg,
@@ -2226,7 +2243,7 @@ pub fn measure_full(
         model,
         metrics,
         skip.max(1),
-        Some(FULL_MEASURE_MAX_SECONDS),
+        max_seconds,
     )
 }
 
@@ -3305,6 +3322,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn test_clamp_measure_sec() {
+        // 默认 600s：长片截到 600，短片取原长
+        assert_eq!(clamp_measure_sec(3600.0, Some(600.0)), 600.0);
+        assert_eq!(clamp_measure_sec(120.0, Some(600.0)), 120.0);
+        // 0 和 None = 整片全测
+        assert_eq!(clamp_measure_sec(3600.0, Some(0.0)), 3600.0);
+        assert_eq!(clamp_measure_sec(3600.0, None), 3600.0);
+        // 自定义上限
+        assert_eq!(clamp_measure_sec(3600.0, Some(90.0)), 90.0);
+    }
+
+    #[test]
     fn test_optimal_encode_params() {
         let av1 = optimal_encode_params("av1_nvenc").expect("AV1 应有最优参数");
         // tune 由界面 tune 框负责，追加参数里不应再出现 -tune
@@ -3498,6 +3527,7 @@ mod tests {
             },
             target: TargetMetric::Vmaf,
             clip_skip: 1,
+            full_measure_sec: Some(FULL_MEASURE_MAX_SECONDS),
             random: None,
             ffmpeg_extra: Vec::new(),
             use_curve: true,
