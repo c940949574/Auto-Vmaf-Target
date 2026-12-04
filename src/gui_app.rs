@@ -109,6 +109,68 @@ fn default_cap_fallback() -> bool { true }
 fn default_full_measure_sec() -> f64 { 600.0 }
 fn default_full_measure_start() -> f64 { 0.0 }
 
+/// 压缩进度文案：已用（剩余）/ 预计总时长。
+///
+/// 按已用时与当前进度线性外推。进度 ≤ 1% 时先不估算——前 1% 的线性外推误差太大，
+/// 报个假数字反而误导。进度溢出（>100%）时剩余按 0 处理，不出现负数。
+pub(crate) fn encode_eta_text(elapsed: f64, pct: f64) -> String {
+    let elapsed = elapsed.max(0.0);
+    if pct > 0.01 {
+        let total = elapsed / pct;
+        let remain = (total - elapsed).max(0.0);
+        format!(
+            "已用 {}（剩 {}）/ 预计 {}",
+            crate::fmt_time(elapsed),
+            crate::fmt_time(remain),
+            crate::fmt_time(total)
+        )
+    } else {
+        format!("已用 {}（估算中…）", crate::fmt_time(elapsed))
+    }
+}
+
+#[cfg(test)]
+mod eta_tests {
+    use super::encode_eta_text;
+
+    #[test]
+    fn estimates_remaining_after_one_percent() {
+        // 已用 60 秒、进度 50% → 总 120 秒，剩 60 秒
+        assert_eq!(
+            encode_eta_text(60.0, 0.5),
+            "已用 00:01:00（剩 00:01:00）/ 预计 00:02:00"
+        );
+    }
+
+    #[test]
+    fn holds_estimate_near_start() {
+        // 进度 ≤ 1% 只报已用，不给假数字
+        assert_eq!(encode_eta_text(3.0, 0.0), "已用 00:00:03（估算中…）");
+        assert_eq!(encode_eta_text(3.0, 0.01), "已用 00:00:03（估算中…）");
+        assert_eq!(
+            encode_eta_text(3.0, 0.02),
+            "已用 00:00:03（剩 00:02:27）/ 预计 00:02:30"
+        );
+    }
+
+    #[test]
+    fn clamps_overflow_and_negative() {
+        // 进度 >100% 时剩余不能为负
+        let text = encode_eta_text(100.0, 1.2);
+        assert!(text.contains("剩 00:00:00"), "溢出时剩余应为 0: {text}");
+        // 负的已用时间按 0 处理
+        assert_eq!(encode_eta_text(-5.0, 0.0), "已用 00:00:00（估算中…）");
+    }
+
+    #[test]
+    fn formats_hours() {
+        // 超过 1 小时要进位到 hh
+        let text = encode_eta_text(3600.0, 0.5);
+        assert!(text.contains("已用 01:00:00"), "{text}");
+        assert!(text.contains("预计 02:00:00"), "{text}");
+    }
+}
+
 #[cfg(test)]
 mod stamp_tests {
     use super::stamp_now;
@@ -2855,20 +2917,10 @@ impl eframe::App for App {
                     }
                     // 已用（剩余）/ 预计总时长：按已用时与当前进度线性外推
                     if let Some(started) = self.encode_started {
-                        let elapsed = started.elapsed().as_secs_f64();
-                        let pct = self.progress as f64;
-                        let eta = if pct > 0.01 {
-                            let total = elapsed / pct;
-                            let remain = (total - elapsed).max(0.0);
-                            format!(
-                                "已用 {}（剩 {}）/ 预计 {}",
-                                crate::fmt_time(elapsed),
-                                crate::fmt_time(remain),
-                                crate::fmt_time(total)
-                            )
-                        } else {
-                            format!("已用 {}（估算中…）", crate::fmt_time(elapsed))
-                        };
+                        let eta = encode_eta_text(
+                            started.elapsed().as_secs_f64(),
+                            self.progress as f64,
+                        );
                         ui.label(egui::RichText::new(eta).small().weak())
                             .on_hover_text("从压缩开始计时；剩余/预计按当前进度线性外推，仅供参考");
                         ui.ctx().request_repaint();
