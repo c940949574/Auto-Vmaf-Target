@@ -9,7 +9,6 @@ use std::sync::atomic::{AtomicU8, Ordering};
 use crate::config::{EncoderKind, SearchConfig};
 use crate::encoder::encoder_kind_of;
 
-
 pub(crate) fn is_cancelled(cfg: &SearchConfig) -> bool {
     cfg.cancel
         .as_ref()
@@ -25,7 +24,9 @@ static ACTIVE_PIDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
 pub fn reset_stop() {
     STOP_LEVEL.store(0, Ordering::SeqCst);
-    if let Ok(mut v) = ACTIVE_PIDS.lock() { v.clear(); }
+    if let Ok(mut v) = ACTIVE_PIDS.lock() {
+        v.clear();
+    }
 }
 
 pub fn stop_level() -> u8 {
@@ -47,7 +48,9 @@ pub(crate) fn ensure_not_stopped() -> Result<()> {
 }
 
 fn untrack_child(pid: u32) {
-    if let Ok(mut v) = ACTIVE_PIDS.lock() { v.retain(|p| *p != pid); }
+    if let Ok(mut v) = ACTIVE_PIDS.lock() {
+        v.retain(|p| *p != pid);
+    }
 }
 
 /// 构造时注册 PID，离开作用域自动注销，异常路径也不会留下僵尸记录
@@ -56,13 +59,17 @@ pub(crate) struct PidGuard(u32);
 impl PidGuard {
     pub(crate) fn new(child: &std::process::Child) -> Self {
         let pid = child.id();
-        if let Ok(mut v) = ACTIVE_PIDS.lock() { v.push(pid); }
+        if let Ok(mut v) = ACTIVE_PIDS.lock() {
+            v.push(pid);
+        }
         Self(pid)
     }
 }
 
 impl Drop for PidGuard {
-    fn drop(&mut self) { untrack_child(self.0); }
+    fn drop(&mut self) {
+        untrack_child(self.0);
+    }
 }
 
 /// 请求停止。hard=false 软停；hard=true 立即 kill 所有活跃 ffmpeg。
@@ -70,15 +77,21 @@ impl Drop for PidGuard {
 pub fn request_stop(hard: bool) -> u8 {
     let want = if hard { 2 } else { 1 };
     let cur = STOP_LEVEL.load(Ordering::SeqCst);
-    if want > cur { STOP_LEVEL.store(want, Ordering::SeqCst); }
+    if want > cur {
+        STOP_LEVEL.store(want, Ordering::SeqCst);
+    }
     let cur = STOP_LEVEL.load(Ordering::SeqCst);
     if cur >= 2 {
         let pids: Vec<u32> = ACTIVE_PIDS.lock().map(|v| v.clone()).unwrap_or_default();
         for pid in pids {
             #[cfg(windows)]
-            let _ = crate::new_cmd("taskkill").args(["/PID", &pid.to_string(), "/F", "/T"]).output();
+            let _ = crate::new_cmd("taskkill")
+                .args(["/PID", &pid.to_string(), "/F", "/T"])
+                .output();
             #[cfg(not(windows))]
-            let _ = crate::new_cmd("kill").args(["-9", &pid.to_string()]).output();
+            let _ = crate::new_cmd("kill")
+                .args(["-9", &pid.to_string()])
+                .output();
         }
     }
     cur

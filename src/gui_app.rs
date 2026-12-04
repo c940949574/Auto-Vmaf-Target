@@ -1,9 +1,9 @@
 use crate::{
-    EncodeProgress, EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig, TargetMetric,
-    auto_cap_kbps, codec_tag, default_full_output_in, default_preset, detect_encoders, detect_metrics,
-    detect_models, encode_full, full_measure_only, global_recommendation, has_libvmaf,
-    kbps_from_output_name, optimal_encode_params, preset_choices, probe_video, recommend_model,
-    run_search, version_line,
+    EncodeProgress, EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig,
+    TargetMetric, auto_cap_kbps, codec_tag, default_full_output_in, default_preset,
+    detect_encoders, detect_metrics, detect_models, encode_full, full_measure_only,
+    global_recommendation, has_libvmaf, kbps_from_output_name, optimal_encode_params,
+    preset_choices, probe_video, recommend_model, run_search, version_line,
 };
 use eframe::egui;
 use std::fs::File;
@@ -105,9 +105,15 @@ struct GuiPrefs {
     keep_partial: bool,
 }
 
-fn default_cap_fallback() -> bool { true }
-fn default_full_measure_sec() -> f64 { 600.0 }
-fn default_full_measure_start() -> f64 { 0.0 }
+fn default_cap_fallback() -> bool {
+    true
+}
+fn default_full_measure_sec() -> f64 {
+    600.0
+}
+fn default_full_measure_start() -> f64 {
+    0.0
+}
 
 /// 压缩进度文案：已用（剩余）/ 预计总时长。
 ///
@@ -542,8 +548,10 @@ pub struct App {
     pending_model: Option<String>,
     pending_preset: Option<String>,
     /// Android: 视频路径输入框（PC 上不使用）
+    #[allow(dead_code)]
     video_path_input: String,
     /// Android: 是否显示可访问视频列表
+    #[allow(dead_code)]
     show_video_list: bool,
     // ---- 音频压缩 ----
     audio_input: Option<PathBuf>,
@@ -690,13 +698,14 @@ mod platform {
 
     /// 选择音频文件（PC；Android 复用视频路径输入框）
     #[cfg(not(target_os = "android"))]
+    #[allow(dead_code)] // 保留给后续音频入口，暂未接入界面
     pub fn pick_audio_file() -> Option<PathBuf> {
         rfd::FileDialog::new()
             .add_filter(
                 "音频/视频",
                 &[
-                    "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus", "mp4", "mkv", "flv",
-                    "mov", "avi", "webm", "ts", "wmv",
+                    "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus", "mp4", "mkv", "flv", "mov",
+                    "avi", "webm", "ts", "wmv",
                 ],
             )
             .pick_file()
@@ -715,8 +724,8 @@ mod platform {
             .add_filter(
                 "视频 / 音频",
                 &[
-                    "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg",
-                    "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus",
+                    "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg", "flac", "wav",
+                    "mp3", "ogg", "m4a", "aac", "opus",
                 ],
             )
             .pick_files()
@@ -812,11 +821,10 @@ impl App {
             [128, 128],
             include_bytes!("../assets/icon_128.rgba"),
         );
-        let logo = Some(cc.egui_ctx.load_texture(
-            "app_logo",
-            logo,
-            egui::TextureOptions::LINEAR,
-        ));
+        let logo = Some(
+            cc.egui_ctx
+                .load_texture("app_logo", logo, egui::TextureOptions::LINEAR),
+        );
         // 优先读显式保存的文件（「保存设置」按钮即时写），其次 eframe storage（退出时写）
         let explicit = std::fs::read_to_string(platform::prefs_path()).ok();
         let raw = explicit.or_else(|| cc.storage.and_then(|s| s.get_string(PREFS_KEY)));
@@ -895,7 +903,11 @@ impl App {
             metrics_avail: MetricSet::NONE,
             bitrate_min: prefs.bitrate_min,
             bitrate_max_expr: if prefs.bitrate_max_expr.trim().is_empty() {
-                if prefs.bitrate_max > 0 { prefs.bitrate_max.to_string() } else { String::new() }
+                if prefs.bitrate_max > 0 {
+                    prefs.bitrate_max.to_string()
+                } else {
+                    String::new()
+                }
             } else {
                 prefs.bitrate_max_expr.clone()
             },
@@ -997,7 +1009,11 @@ impl App {
         self.bitrate_min = p.bitrate_min;
         // 旧配置只有 bitrate_max（纯 kbps），新配置优先用表达式
         self.bitrate_max_expr = if p.bitrate_max_expr.trim().is_empty() {
-            if p.bitrate_max > 0 { p.bitrate_max.to_string() } else { String::new() }
+            if p.bitrate_max > 0 {
+                p.bitrate_max.to_string()
+            } else {
+                String::new()
+            }
         } else {
             p.bitrate_max_expr.clone()
         };
@@ -1078,8 +1094,8 @@ impl App {
             return;
         };
         let exts = [
-            "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg",
-            "flac", "wav", "mp3", "ogg", "m4a", "aac", "opus",
+            "mp4", "mkv", "mov", "avi", "webm", "ts", "flv", "wmv", "mpg", "flac", "wav", "mp3",
+            "ogg", "m4a", "aac", "opus",
         ];
         let mut files: Vec<PathBuf> = match std::fs::read_dir(&dir) {
             Ok(rd) => rd
@@ -1098,7 +1114,8 @@ impl App {
         };
         files.sort();
         if files.is_empty() {
-            self.log.push(format!("文件夹里没有可处理的视频/音频：{}", dir.display()));
+            self.log
+                .push(format!("文件夹里没有可处理的视频/音频：{}", dir.display()));
             return;
         }
         self.start_queue(files);
@@ -1116,16 +1133,23 @@ impl App {
                 Some(p) => {
                     let p = p.clone();
                     files.remove(0);
-                    if p.is_file() { break Some(p); }
-                    self.log.push(format!("ERROR: 文件不存在，跳过：{}", p.display()));
+                    if p.is_file() {
+                        break Some(p);
+                    }
+                    self.log
+                        .push(format!("ERROR: 文件不存在，跳过：{}", p.display()));
                 }
                 None => break None,
             }
         };
         self.queue = files;
         match first {
-            Some(p) => { self.load_first(&p); }
-            None => self.log.push("ERROR: 队列里的文件都不存在，无可处理项".into()),
+            Some(p) => {
+                self.load_first(&p);
+            }
+            None => self
+                .log
+                .push("ERROR: 队列里的文件都不存在，无可处理项".into()),
         }
     }
 
@@ -1154,9 +1178,8 @@ impl App {
         self.audio_rec = None;
         self.audio_encode_pending = false;
         if !p.is_file() {
-            self.log.push(format!(
-                "ERROR: 文件不存在，跳过：{}", p.display()
-            ));
+            self.log
+                .push(format!("ERROR: 文件不存在，跳过：{}", p.display()));
             // 清掉可能的旧状态，避免用上一个文件的信息误跑
             self.video = None;
             self.meta = None;
@@ -1200,8 +1223,10 @@ impl App {
                 self.full_temp = None;
                 self.full_report = None;
                 self.full_out_dir = None;
-                self.log
-                    .push(format!("按音频载入：{}（无视频流，仅可压音轨）", self.video.as_ref().unwrap().display()));
+                self.log.push(format!(
+                    "按音频载入：{}（无视频流，仅可压音轨）",
+                    self.video.as_ref().unwrap().display()
+                ));
             }
         }
         true
@@ -1512,7 +1537,8 @@ impl App {
             return;
         };
         if !input.is_file() {
-            self.log.push(format!("音频文件不存在：{}", input.display()));
+            self.log
+                .push(format!("音频文件不存在：{}", input.display()));
             return;
         }
         if self.ffmpeg_path.as_os_str().is_empty() {
@@ -1524,9 +1550,12 @@ impl App {
         let tx = self.tx.clone();
         self.audio_analyzing = true;
         self.audio_rec = None;
-        self.log.push(format!("分析音频：{}（取前 {seconds:.0}s）", input.display()));
-        std::thread::spawn(move || {
-            match crate::audio::analyze_file(&ffmpeg, &input, seconds) {
+        self.log.push(format!(
+            "分析音频：{}（取前 {seconds:.0}s）",
+            input.display()
+        ));
+        std::thread::spawn(
+            move || match crate::audio::analyze_file(&ffmpeg, &input, seconds) {
                 Ok(rec) => {
                     let summary = format!(
                         "音频频谱：平坦度 {:.5} | 12k+ {:.4} | 过零率 {:.0}/s | 质心 {:.0}Hz → 推荐 {} kbps",
@@ -1542,8 +1571,8 @@ impl App {
                     let _ = tx.send(Ev::Error(format!("音频分析失败：{e:#}")));
                     let _ = tx.send(Ev::Log("音频分析结束".into()));
                 }
-            }
-        });
+            },
+        );
     }
 
     /// 音频：按推荐（或手动指定）码率压缩 opus（后台线程）
@@ -1584,10 +1613,11 @@ impl App {
         };
         let ffmpeg = self.ffmpeg_path.clone();
         let ffprobe = self.ffprobe_path.clone();
-        let is_video = !ffprobe.as_os_str().is_empty()
-            && crate::audio::has_video_stream(&ffprobe, &input);
+        let is_video =
+            !ffprobe.as_os_str().is_empty() && crate::audio::has_video_stream(&ffprobe, &input);
         if target != AudioTarget::Audio && !is_video {
-            self.log.push("「仅画面」/「画面+音轨」需要选择视频文件".into());
+            self.log
+                .push("「仅画面」/「画面+音轨」需要选择视频文件".into());
             return;
         }
         let mux_back = is_video && self.audio_video_mux && target == AudioTarget::Audio;
@@ -1655,20 +1685,18 @@ impl App {
         };
         // 与「输出压缩后全片」勾选保持一致：选了目录就把音轨/画面成品也放进去
         let out_dir = if self.full_keep {
-            if let Some(d) = &self.full_out_dir {
-                if !d.is_dir() {
-                    self.log.push(format!("输出目录不可用：{}", d.display()));
-                    return;
-                }
+            if let Some(d) = &self.full_out_dir
+                && !d.is_dir()
+            {
+                self.log.push(format!("输出目录不可用：{}", d.display()));
+                return;
             }
             self.full_out_dir.as_deref()
         } else {
             None
         };
         let out = if let Some(c) = &cfg {
-            crate::audio::default_target_output_in(
-                &input, target, &c.codec, v_kbps, kbps, out_dir,
-            )
+            crate::audio::default_target_output_in(&input, target, &c.codec, v_kbps, kbps, out_dir)
         } else if mux_back {
             crate::audio::default_video_output_in(&input, kbps, out_dir)
         } else {
@@ -1687,7 +1715,14 @@ impl App {
             if target == AudioTarget::Audio {
                 format!("音轨 {kbps} kbps")
             } else {
-                format!("画面 {v_kbps} kbps / 音轨 {}", if kbps > 0 { format!("{kbps} kbps") } else { "原样" .into() })
+                format!(
+                    "画面 {v_kbps} kbps / 音轨 {}",
+                    if kbps > 0 {
+                        format!("{kbps} kbps")
+                    } else {
+                        "原样".into()
+                    }
+                )
             },
             out.display(),
             if mux_back {
@@ -1715,7 +1750,13 @@ impl App {
                     let _ = tx_log.send(Ev::Log(s.to_string()));
                 };
                 crate::audio::encode_video_audio(
-                    &ffmpeg, &ffprobe, &input, kbps, &out, "画面原样 copy，音轨 opus", &log,
+                    &ffmpeg,
+                    &ffprobe,
+                    &input,
+                    kbps,
+                    &out,
+                    "画面原样 copy，音轨 opus",
+                    &log,
                 )
             } else {
                 crate::audio::encode_opus(&ffmpeg, &input, kbps, &out)
@@ -1742,12 +1783,12 @@ impl App {
         if self.keep_partial || crate::stop_level() < 2 {
             return;
         }
-        if let Some(p) = self.partial_out.take() {
-            if p.is_file() {
-                match std::fs::remove_file(&p) {
-                    Ok(()) => self.log.push(format!("已删除半成品：{}", p.display())),
-                    Err(e) => self.log.push(format!("删除半成品失败：{e}")),
-                }
+        if let Some(p) = self.partial_out.take()
+            && p.is_file()
+        {
+            match std::fs::remove_file(&p) {
+                Ok(()) => self.log.push(format!("已删除半成品：{}", p.display())),
+                Err(e) => self.log.push(format!("删除半成品失败：{e}")),
             }
         }
     }
@@ -1803,26 +1844,21 @@ impl App {
                         .or_else(|| self.models.iter().position(|m| m.usable))
                         .unwrap_or(0);
                     // 恢复上次设置：列表异步检测完成后才按名字匹配索引
-                    if let Some(name) = self.pending_codec.take() {
-                        if let Some(i) = self
+                    if let Some(name) = self.pending_codec.take()
+                        && let Some(i) = self
                             .encoders
                             .iter()
                             .position(|e| e.usable && e.name == name)
-                        {
-                            self.enc_idx = i;
-                            if let Some(p) = self.pending_preset.take() {
-                                self.preset = p;
-                            }
+                    {
+                        self.enc_idx = i;
+                        if let Some(p) = self.pending_preset.take() {
+                            self.preset = p;
                         }
                     }
-                    if let Some(name) = self.pending_model.take() {
-                        if let Some(i) = self
-                            .models
-                            .iter()
-                            .position(|m| m.usable && m.name == name)
-                        {
-                            self.model_idx = i;
-                        }
+                    if let Some(name) = self.pending_model.take()
+                        && let Some(i) = self.models.iter().position(|m| m.usable && m.name == name)
+                    {
+                        self.model_idx = i;
                     }
                     self.detecting = false;
                     self.log.push(format!(
@@ -1886,7 +1922,8 @@ impl App {
                     cancelled,
                 } => {
                     // 没达标时按搜索上限压；meta 下面要 move 进 self，先算好 cap
-                    let fallback_cap = self.make_cfg()
+                    let fallback_cap = self
+                        .make_cfg()
                         .and_then(|cfg| crate::bitrate_plan(&cfg, &meta).ok())
                         .map(|plan| plan.cap)
                         .unwrap_or_else(|| crate::auto_cap_kbps(&meta));
@@ -1921,21 +1958,38 @@ impl App {
                                     self.log.push(format!("ERROR: {msg}"));
                                     // errorlog 落在源视频目录，文件名 = 父目录名_yyyyMMdd-mmss.log
                                     if let Some(v) = self.video.clone() {
-                                        match write_cap_fallback_errorlog(&v, fallback_cap, &self.rows) {
-                                            Some(p) => self.log.push(format!("错误日志: {}", p.display())),
-                                            None => self.log.push("错误日志写入失败（目录不可写）".into()),
+                                        match write_cap_fallback_errorlog(
+                                            &v,
+                                            fallback_cap,
+                                            &self.rows,
+                                        ) {
+                                            Some(p) => {
+                                                self.log.push(format!("错误日志: {}", p.display()))
+                                            }
+                                            None => self
+                                                .log
+                                                .push("错误日志写入失败（目录不可写）".into()),
                                         }
                                     }
                                     (fallback_cap, true)
                                 } else {
                                     // 关掉兜底：跳过压缩，但仍写 errorlog（没达标本身就是异常，两种情况都留痕）
                                     self.log.push(
-                                        "ERROR: 没有达标片段，且已关闭「按上限压」；跳过本文件".into(),
+                                        "ERROR: 没有达标片段，且已关闭「按上限压」；跳过本文件"
+                                            .into(),
                                     );
                                     if let Some(v) = self.video.clone() {
-                                        match write_cap_fallback_errorlog(&v, fallback_cap, &self.rows) {
-                                            Some(p) => self.log.push(format!("错误日志: {}", p.display())),
-                                            None => self.log.push("错误日志写入失败（目录不可写）".into()),
+                                        match write_cap_fallback_errorlog(
+                                            &v,
+                                            fallback_cap,
+                                            &self.rows,
+                                        ) {
+                                            Some(p) => {
+                                                self.log.push(format!("错误日志: {}", p.display()))
+                                            }
+                                            None => self
+                                                .log
+                                                .push("错误日志写入失败（目录不可写）".into()),
                                         }
                                     }
                                     self.advance_queue();
@@ -2965,11 +3019,10 @@ impl eframe::App for App {
                             .and_then(|p| p.parent().map(|d| d.to_path_buf()))
                     });
                     #[cfg(not(target_os = "android"))]
-                    if ui.button("选择文件夹…").clicked() {
-                        if let Some(d) = platform::pick_output_dir(dir.as_deref()) {
+                    if ui.button("选择文件夹…").clicked()
+                        && let Some(d) = platform::pick_output_dir(dir.as_deref()) {
                             self.full_out_dir = Some(d);
                         }
-                    }
                     let text = dir
                         .as_ref()
                         .map(|d| d.display().to_string())
@@ -2993,11 +3046,10 @@ impl eframe::App for App {
                     )
                     .changed();
                 #[cfg(not(target_os = "android"))]
-                if ui.button("选择…").clicked() {
-                    if let Some(d) = platform::pick_output_dir(None) {
+                if ui.button("选择…").clicked()
+                    && let Some(d) = platform::pick_output_dir(None) {
                         self.temp_dir = d.display().to_string();
                     }
-                }
                 if changed {
                     self.apply_temp_root();
                 }

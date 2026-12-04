@@ -2,9 +2,7 @@
 //!
 //! 由 src/lib.rs 拆分而来；对外 API 通过 lib.rs 的 `pub use` 重导出。
 
-
 use crate::config::EncoderKind;
-
 
 pub const FFMPEG_CANDIDATES: &[&str] = &[
     r"E:\AI-models\ffmpeg-v1\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe",
@@ -163,9 +161,9 @@ pub fn default_preset(codec: &str) -> &'static str {
 /// 返回 None 表示该编码器没有实测结论，不应套用。
 pub fn optimal_encode_params(codec: &str) -> Option<&'static str> {
     match codec {
-        "av1_nvenc" => Some(
-            "-rc-lookahead 24 -temporal-aq 1 -tf_level 4 -spatial-aq 1 -aq-strength 1",
-        ),
+        "av1_nvenc" => {
+            Some("-rc-lookahead 24 -temporal-aq 1 -tf_level 4 -spatial-aq 1 -aq-strength 1")
+        }
         "hevc_nvenc" => Some("-rc-lookahead 24 -temporal-aq 1"),
         _ => None,
     }

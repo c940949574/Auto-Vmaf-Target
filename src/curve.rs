@@ -2,9 +2,6 @@
 //!
 //! 由 src/lib.rs 拆分而来；对外 API 通过 lib.rs 的 `pub use` 重导出。
 
-
-
-
 /// 率失真曲线拟合结果：`vmaf = vmax - k / rate^p`。
 ///
 /// 实测三段不同帧率/分辨率素材（60fps 1080x1920 / 30fps 900x720 /
@@ -81,7 +78,7 @@ pub fn fit_rate_curve(samples: &[(f64, f64)]) -> Option<RateCurve> {
                 d * d
             })
             .sum();
-        if best.map_or(true, |(_, e)| sse < e) {
+        if best.is_none_or(|(_, e)| sse < e) {
             best = Some((curve, sse));
         }
     }

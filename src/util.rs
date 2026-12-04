@@ -3,10 +3,8 @@
 //! 由 src/lib.rs 拆分而来；对外 API 通过 lib.rs 的 `pub use` 重导出。
 
 use anyhow::{Result, anyhow};
-use std::io::BufRead;
 
 use crate::config::Meta;
-
 
 /// splitmix64：只用来生成采样起点，避免为一点随机数引入额外依赖。
 pub(crate) fn splitmix64(state: &mut u64) -> u64 {
@@ -65,7 +63,7 @@ pub fn snap_kbps(kbps: u32) -> u32 {
 pub(crate) fn probe_offset(kbps: u32) -> u32 {
     let step = bitrate_step_kbps(kbps);
     let pct = (kbps as f64 * 0.03).ceil() as u32;
-    ((pct + step - 1) / step * step).max(step)
+    (pct.div_ceil(step) * step).max(step)
 }
 
 pub fn parse_time(s: &str) -> Result<f64> {
@@ -143,12 +141,16 @@ pub fn parse_cap_input(input: &str, src_kbps: Option<u32>) -> Option<u32> {
     }
     if let Some(num) = s.strip_suffix('%') {
         let pct: f64 = num.trim().parse().ok()?;
-        if !pct.is_finite() || pct <= 0.0 { return None; }
+        if !pct.is_finite() || pct <= 0.0 {
+            return None;
+        }
         let src = src_kbps?;
         return Some(((src as f64 * pct / 100.0).round() as u32).max(100));
     }
     let v: f64 = s.parse().ok()?;
-    if !v.is_finite() || v <= 0.0 { return None; }
+    if !v.is_finite() || v <= 0.0 {
+        return None;
+    }
     if v < 1.0 {
         let src = src_kbps?;
         return Some(((src as f64 * v).round() as u32).max(100));

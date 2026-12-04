@@ -45,8 +45,8 @@ const HOP: usize = 2048;
 
 /// 常见视频扩展名（ffprobe 不可用时的回退判断）
 const VIDEO_EXTS: &[&str] = &[
-    "mp4", "mkv", "mov", "avi", "flv", "webm", "ts", "m4v", "wmv", "mpg", "mpeg", "3gp",
-    "m2ts", "mts",
+    "mp4", "mkv", "mov", "avi", "flv", "webm", "ts", "m4v", "wmv", "mpg", "mpeg", "3gp", "m2ts",
+    "mts",
 ];
 
 /// 按扩展名粗判是否视频
@@ -61,7 +61,9 @@ pub fn looks_like_video(path: &Path) -> bool {
 fn run_status(cmd: &mut std::process::Command) -> Result<std::process::ExitStatus> {
     crate::ensure_not_stopped()?;
     use std::process::Stdio;
-    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     let mut child = cmd.spawn().with_context(|| "无法启动 ffmpeg")?;
     let _guard = crate::PidGuard::new(&child);
     child.wait().with_context(|| "等待 ffmpeg 结束失败")
@@ -91,8 +93,12 @@ pub fn has_video_stream(ffprobe: &Path, input: &Path) -> bool {
 
 /// 读取 wav（PCM 16/24/32bit 或 float），返回单声道 f32 样本与采样率
 pub fn read_wav_mono(path: &Path) -> Result<(u32, Vec<f32>)> {
-    let mut reader = WavReader::open(path)
-        .with_context(|| format!("读取 wav 失败：{}（仅支持 PCM wav，请先转成 wav）", path.display()))?;
+    let mut reader = WavReader::open(path).with_context(|| {
+        format!(
+            "读取 wav 失败：{}（仅支持 PCM wav，请先转成 wav）",
+            path.display()
+        )
+    })?;
     let spec = reader.spec();
     let sr = spec.sample_rate;
     let raw: Vec<f32> = match spec.sample_format {
@@ -155,10 +161,7 @@ pub fn analyze(samples: &[f32], sr: u32) -> Result<AudioFeatures> {
     }
 
     // 谱平坦度 = 几何均值 / 算术均值
-    let log_sum: f64 = spectrum
-        .iter()
-        .map(|&p| (p / total + 1e-20).ln())
-        .sum();
+    let log_sum: f64 = spectrum.iter().map(|&p| (p / total + 1e-20).ln()).sum();
     let geo = (log_sum / bins as f64).exp();
     let arith = 1.0 / bins as f64;
     let flatness = (geo / arith).min(1.0);
@@ -184,7 +187,8 @@ pub fn analyze(samples: &[f32], sr: u32) -> Result<AudioFeatures> {
 
     let mut zc = 0usize;
     for i in 1..n {
-        if (samples[i - 1] < 0.0 && samples[i] >= 0.0) || (samples[i - 1] >= 0.0 && samples[i] < 0.0)
+        if (samples[i - 1] < 0.0 && samples[i] >= 0.0)
+            || (samples[i - 1] >= 0.0 && samples[i] < 0.0)
         {
             zc += 1;
         }
@@ -223,7 +227,10 @@ pub fn recommend(f: &AudioFeatures) -> AudioRecommendation {
 
     if kbps < 96 && (f.hf12k > 0.002 || f.zcr > 1050.0) {
         kbps = 96;
-        reason = format!("{reason}；但 12k+ 占比 {:.4} / 过零率 {:.0} 偏高", f.hf12k, f.zcr);
+        reason = format!(
+            "{reason}；但 12k+ 占比 {:.4} / 过零率 {:.0} 偏高",
+            f.hf12k, f.zcr
+        );
     }
 
     let warning = if f.flatness > 0.02 {
@@ -251,24 +258,25 @@ pub fn analyze_file(ffmpeg: &Path, input: &Path, seconds: f64) -> Result<AudioRe
     let wav = td.path().join("sample.wav");
     let mut cmd = crate::new_cmd(ffmpeg);
     cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-t",
-            &seconds.to_string(),
-            "-i",
-            &input.display().to_string(),
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "48000",
-            "-c:a",
-            "pcm_s16le",
-            &wav.display().to_string(),
-            "-y",
-        ]);
-    let status = run_status(&mut cmd).with_context(|| format!("调用 ffmpeg 失败：{}", ffmpeg.display()))?;
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-t",
+        &seconds.to_string(),
+        "-i",
+        &input.display().to_string(),
+        "-vn",
+        "-ac",
+        "1",
+        "-ar",
+        "48000",
+        "-c:a",
+        "pcm_s16le",
+        &wav.display().to_string(),
+        "-y",
+    ]);
+    let status =
+        run_status(&mut cmd).with_context(|| format!("调用 ffmpeg 失败：{}", ffmpeg.display()))?;
     if !status.success() {
         bail!("ffmpeg 抽取音频失败：{}", input.display());
     }
@@ -309,23 +317,23 @@ fn encode_opus_file(ffmpeg: &Path, input: &Path, kbps: u32, output: &Path) -> Re
     }
     let mut cmd = crate::new_cmd(ffmpeg);
     cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-i",
-            &input.display().to_string(),
-            "-vn",
-            "-sn",
-            "-dn",
-            "-c:a",
-            "libopus",
-            "-b:a",
-            &format!("{kbps}k"),
-            "-vbr",
-            "on",
-            &output.display().to_string(),
-            "-y",
-        ]);
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-i",
+        &input.display().to_string(),
+        "-vn",
+        "-sn",
+        "-dn",
+        "-c:a",
+        "libopus",
+        "-b:a",
+        &format!("{kbps}k"),
+        "-vbr",
+        "on",
+        &output.display().to_string(),
+        "-y",
+    ]);
     let status = run_status(&mut cmd).with_context(|| "调用 ffmpeg 编码失败")?;
     if !status.success() {
         bail!("opus 编码失败");
@@ -540,6 +548,7 @@ pub fn encode_video_audio(
 /// - Audio：只换音轨（画面 copy）
 /// - Video：只重编画面（音轨 copy）
 /// - Both：先重编画面到临时文件，再把音轨换成 opus
+#[allow(clippy::too_many_arguments)] // 输出路径、码率、目标与进度回调都要一起传
 pub fn process_video(
     ffmpeg: &Path,
     ffprobe: &Path,
@@ -558,9 +567,15 @@ pub fn process_video(
         bail!("压画面需要指定视频码率（--video-kbps），0 表示未设置");
     }
     match target {
-        AudioTarget::Audio => {
-            encode_video_audio(ffmpeg, ffprobe, &cfg.input, a_kbps, out, "画面原样 copy，音轨 opus", log)
-        }
+        AudioTarget::Audio => encode_video_audio(
+            ffmpeg,
+            ffprobe,
+            &cfg.input,
+            a_kbps,
+            out,
+            "画面原样 copy，音轨 opus",
+            log,
+        ),
         AudioTarget::Video => crate::encode_full(cfg, v_kbps, out, log, progress),
         AudioTarget::Both => {
             let td = crate::new_temp_dir()?;
@@ -570,7 +585,15 @@ pub fn process_video(
             // 步骤 1 被强停的话，不要接着启动步骤 2 的 opus/封装 ffmpeg
             crate::ensure_not_stopped()?;
             log("步骤 2/2：音轨换成 opus，画面 stream copy");
-            encode_video_audio(ffmpeg, ffprobe, &mid, a_kbps, out, "画面已重编码，音轨 opus", log)?;
+            encode_video_audio(
+                ffmpeg,
+                ffprobe,
+                &mid,
+                a_kbps,
+                out,
+                "画面已重编码，音轨 opus",
+                log,
+            )?;
             Ok(())
         }
     }
@@ -670,7 +693,12 @@ mod tests {
         for (p, name) in [
             (
                 default_target_output_in(
-                    &input, AudioTarget::Both, "h264_nvenc", 3000, 75, Some(&out_dir),
+                    &input,
+                    AudioTarget::Both,
+                    "h264_nvenc",
+                    3000,
+                    75,
+                    Some(&out_dir),
                 ),
                 "clip_264NVE-3000_OP75.mkv",
             ),
@@ -683,7 +711,12 @@ mod tests {
                 "clip_OP75.mp4.opus",
             ),
         ] {
-            assert_eq!(p.parent().unwrap(), out_dir.as_path(), "输出应在指定目录: {}", p.display());
+            assert_eq!(
+                p.parent().unwrap(),
+                out_dir.as_path(),
+                "输出应在指定目录: {}",
+                p.display()
+            );
             assert_eq!(p.file_name().unwrap(), name);
         }
         // None 仍回输入同目录

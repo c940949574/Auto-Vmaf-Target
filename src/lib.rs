@@ -33,23 +33,15 @@ pub use search::*;
 pub use sys::*;
 pub use util::*;
 
-
 pub use docs::{DOC_NAMES, EncoderDoc, encoder_doc};
-
 
 #[cfg(test)]
 mod tests {
     use crate::*;
-    
-    
-    
+
     use std::fs;
-    
+
     use std::path::{Path, PathBuf};
-    
-    
-    
-    
 
     #[test]
     fn test_clamp_measure_sec() {
@@ -80,7 +72,11 @@ mod tests {
         set_temp_root(Some(base.clone()));
         let d = new_temp_dir().expect("应能在指定根目录下建临时目录");
         let p = d.path().to_path_buf();
-        assert!(p.starts_with(&base), "临时目录应在暂存根目录下: {}", p.display());
+        assert!(
+            p.starts_with(&base),
+            "临时目录应在暂存根目录下: {}",
+            p.display()
+        );
         assert!(p.is_dir());
         drop(d);
         let _ = fs::remove_dir_all(&base);
@@ -93,7 +89,10 @@ mod tests {
         let e = probe_executable(&p).expect_err("不存在的路径必须报错");
         let msg = format!("{e:#}");
         assert!(msg.contains("无法启动"), "错误应说明启动失败: {msg}");
-        assert!(msg.contains("avt_no_such_ffmpeg_9d3f"), "错误应带路径: {msg}");
+        assert!(
+            msg.contains("avt_no_such_ffmpeg_9d3f"),
+            "错误应带路径: {msg}"
+        );
     }
 
     #[test]
@@ -126,7 +125,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("avt_brokenff_t{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let p = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        let p = dir.join(if cfg!(windows) {
+            "ffmpeg.exe"
+        } else {
+            "ffmpeg"
+        });
         fs::write(&p, b"not an executable").unwrap();
         let e = find_ffmpeg(Some(&p)).expect_err("跑不起来的 ffmpeg 必须报错");
         let msg = format!("{e:#}");
@@ -180,17 +183,33 @@ mod tests {
     #[test]
     fn test_fit_rate_curve() {
         // 60fps 1080x1920 实测 12 点中的 4 个分散点（低/中/高/顶）
-        let s = [(1764.7, 83.20), (4376.9, 89.36), (8622.4, 92.42), (15952.8, 94.29)];
+        let s = [
+            (1764.7, 83.20),
+            (4376.9, 89.36),
+            (8622.4, 92.42),
+            (15952.8, 94.29),
+        ];
         let c = fit_rate_curve(&s).expect("拟合应成功");
         assert!((c.vmaf_at(4376.9) - 89.36).abs() < 0.5, "拟合点残差过大");
         let r = c.rate_for(92.5).expect("92.5 应可达");
-        assert!((r - 8862.0).abs() / 8862.0 < 0.10, "92.5 码率预测偏差应 < 10%");
+        assert!(
+            (r - 8862.0).abs() / 8862.0 < 0.10,
+            "92.5 码率预测偏差应 < 10%"
+        );
 
         // 30fps 900x720
-        let s2 = [(445.3, 85.35), (1311.6, 90.11), (3146.4, 91.81), (6521.1, 92.47)];
+        let s2 = [
+            (445.3, 85.35),
+            (1311.6, 90.11),
+            (3146.4, 91.81),
+            (6521.1, 92.47),
+        ];
         let c2 = fit_rate_curve(&s2).expect("拟合应成功");
         let r2 = c2.rate_for(92.5).expect("92.5 应可达");
-        assert!((r2 - 6572.0).abs() / 6572.0 < 0.10, "30fps 预测偏差应 < 10%");
+        assert!(
+            (r2 - 6572.0).abs() / 6572.0 < 0.10,
+            "30fps 预测偏差应 < 10%"
+        );
 
         // 目标超过饱和上限 -> 不可达
         assert!(c2.rate_for(99.0).is_none());
@@ -205,7 +224,12 @@ mod tests {
         assert_eq!(split_ffmpeg_args("-b:v 1000k"), vec!["-b:v", "1000k"]);
         assert_eq!(
             split_ffmpeg_args(r#"-x264-params "keyint=30:min-keyint=30" -rc-lookahead 20"#),
-            vec!["-x264-params", "keyint=30:min-keyint=30", "-rc-lookahead", "20"]
+            vec![
+                "-x264-params",
+                "keyint=30:min-keyint=30",
+                "-rc-lookahead",
+                "20"
+            ]
         );
         assert_eq!(
             split_ffmpeg_args("-metadata:s:v:0 'BPS=2500000'"),
@@ -275,15 +299,29 @@ mod tests {
     fn test_encoder_filter() {
         // 真正的硬件编码器：codec 前缀 + 后端后缀都要命中
         for name in [
-            "av1_nvenc", "hevc_nvenc", "h264_qsv", "av1_amf", "h264_vaapi",
-            "hevc_mf", "av1_vulkan", "h264_d3d12va",
+            "av1_nvenc",
+            "hevc_nvenc",
+            "h264_qsv",
+            "av1_amf",
+            "h264_vaapi",
+            "hevc_mf",
+            "av1_vulkan",
+            "h264_d3d12va",
         ] {
             assert!(is_hw_encoder(name), "{name} 应识别为硬件");
         }
         // 软件编码器、后端名不全、前缀不对的都不能算硬件
         for name in [
-            "libx264", "libsvtav1", "libaom-av1", "libvpx-vp9",
-            "av1_nvenc_extra", "notav1_nvenc", "nvenc", "av1_", "_nvenc", "",
+            "libx264",
+            "libsvtav1",
+            "libaom-av1",
+            "libvpx-vp9",
+            "av1_nvenc_extra",
+            "notav1_nvenc",
+            "nvenc",
+            "av1_",
+            "_nvenc",
+            "",
         ] {
             assert!(!is_hw_encoder(name), "{name} 不应识别为硬件");
         }
@@ -502,7 +540,10 @@ mod tests {
 
         // 单段超长 / 段数×片长超出 / 片长不够 → 全片单点采样
         assert_eq!(random_starts(3.0, 5.0, rc), vec![0.0]);
-        assert_eq!(random_starts(58.0, 10.0, RandomClips::new(20, 42)), vec![0.0]);
+        assert_eq!(
+            random_starts(58.0, 10.0, RandomClips::new(20, 42)),
+            vec![0.0]
+        );
         assert_eq!(random_starts(58.0, 60.0, rc), vec![0.0]);
 
         // 计划里用 r1..rN 标签，并忽略手动起点
@@ -538,7 +579,11 @@ mod tests {
         assert_eq!(probe_offset(5000), 200); // 150 → 200（100 档）
         for k in [25, 100, 333, 668, 1000, 3072, 4321, 5000, 8000] {
             let step = bitrate_step_kbps(k);
-            assert_eq!(probe_offset(k) % step, 0, "probe_offset({k}) 不在 {step} 网格上");
+            assert_eq!(
+                probe_offset(k) % step,
+                0,
+                "probe_offset({k}) 不在 {step} 网格上"
+            );
         }
     }
 
@@ -553,9 +598,15 @@ mod tests {
         assert_eq!(snap_kbps(3072), 3050); // 50 档
         assert_eq!(snap_kbps(5001), 5000); // 100 档
         assert_eq!(snap_kbps(8073), 8000); // 100 档
-        for k in [1, 24, 25, 26, 99, 100, 668, 999, 1000, 1501, 3072, 4999, 5000, 8073, 9999] {
+        for k in [
+            1, 24, 25, 26, 99, 100, 668, 999, 1000, 1501, 3072, 4999, 5000, 8073, 9999,
+        ] {
             let snapped = snap_kbps(k);
-            assert_eq!(snapped % bitrate_step_kbps(snapped), 0, "snap_kbps({k}) 未对齐");
+            assert_eq!(
+                snapped % bitrate_step_kbps(snapped),
+                0,
+                "snap_kbps({k}) 未对齐"
+            );
         }
 
         // 码率计划的上限/候选点全部落在对应量级的网格上（即使原片 75% 不整除）
@@ -695,7 +746,8 @@ mod tests {
         assert_eq!(p.speed, Some(29.0));
 
         // bitrate/speed 为 N/A 时，码率从 total_size / out_time 反推
-        let block2 = "bitrate=N/A\ntotal_size=800000\nout_time_us=1000000\nspeed=N/A\nprogress=continue\n";
+        let block2 =
+            "bitrate=N/A\ntotal_size=800000\nout_time_us=1000000\nspeed=N/A\nprogress=continue\n";
         let p2 = parse_ffmpeg_progress(block2, 2.0).unwrap();
         assert_eq!(p2.pct, 0.5);
         assert_eq!(p2.kbps, Some(6400));
@@ -829,9 +881,15 @@ mod tests {
                 xpsnr: mask & 4 != 0,
             };
             let mut want = String::from("VMAF");
-            if m.psnr { want.push_str("+PSNR"); }
-            if m.ssim { want.push_str("+SSIM"); }
-            if m.xpsnr { want.push_str("+XPSNR"); }
+            if m.psnr {
+                want.push_str("+PSNR");
+            }
+            if m.ssim {
+                want.push_str("+SSIM");
+            }
+            if m.xpsnr {
+                want.push_str("+XPSNR");
+            }
             assert_eq!(m.describe(), want, "组合 {mask:03b}");
         }
         assert_eq!(MetricSet::NONE.describe(), "VMAF");

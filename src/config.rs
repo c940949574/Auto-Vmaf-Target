@@ -7,8 +7,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-
-
 #[derive(Clone, Debug)]
 pub struct Meta {
     pub duration: f64,
@@ -186,19 +184,33 @@ pub fn split_ffmpeg_args(s: &str) -> Vec<String> {
     for ch in s.chars() {
         match quote {
             Some(q) => {
-                if ch == q { quote = None; }
-                else { cur.push(ch); }
+                if ch == q {
+                    quote = None;
+                } else {
+                    cur.push(ch);
+                }
             }
             None => match ch {
-                '\'' | '"' => { quote = Some(ch); started = true; }
-                c if c.is_whitespace() => {
-                    if started { out.push(std::mem::take(&mut cur)); started = false; }
+                '\'' | '"' => {
+                    quote = Some(ch);
+                    started = true;
                 }
-                c => { cur.push(c); started = true; }
+                c if c.is_whitespace() => {
+                    if started {
+                        out.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                }
+                c => {
+                    cur.push(c);
+                    started = true;
+                }
             },
         }
     }
-    if started { out.push(cur); }
+    if started {
+        out.push(cur);
+    }
     out
 }
 

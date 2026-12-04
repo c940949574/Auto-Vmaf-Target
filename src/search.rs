@@ -7,7 +7,9 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::config::{CancelledError, Meta, RandomClips, Row, Score, SearchConfig, SearchOutcome, TargetMetric, Trial};
+use crate::config::{
+    CancelledError, Meta, RandomClips, Row, Score, SearchConfig, SearchOutcome, TargetMetric, Trial,
+};
 use crate::control::{effective_parallel, is_cancelled};
 use crate::curve::fit_rate_curve;
 use crate::encoder::is_hw_encoder;
@@ -16,9 +18,12 @@ use crate::full::{clip_actual_kbps, measure_quality};
 use crate::plan::{bitrate_plan, effective_clip, sampling_plan};
 use crate::probe::{encode_clip, make_ref_clip};
 use crate::sys::new_temp_dir;
-use crate::util::{MIN_BITRATE_STEP_KBPS, bitrate_source_note, bitrate_step_kbps, fmt_time, probe_offset, resolve_seed, snap_kbps};
+use crate::util::{
+    MIN_BITRATE_STEP_KBPS, bitrate_source_note, bitrate_step_kbps, fmt_time, probe_offset,
+    resolve_seed, snap_kbps,
+};
 
-
+#[allow(clippy::too_many_arguments)] // 评测需要配置、元数据、缓存与记录表同时在场
 fn evaluate(
     cfg: &SearchConfig,
     meta: &Meta,
@@ -162,7 +167,10 @@ fn search_one(
             h,
             log,
         )?;
-        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+        if cfg
+            .target
+            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+        {
             hi = Some(h);
             let below: Vec<u32> = rates.iter().copied().filter(|&r| r < h).collect();
             for r in below.iter().rev() {
@@ -177,7 +185,10 @@ fn search_one(
                     *r,
                     log,
                 )?;
-                if cfg.target.passes_with(&sr, cfg.threshold, cfg.ssim_threshold) {
+                if cfg
+                    .target
+                    .passes_with(&sr, cfg.threshold, cfg.ssim_threshold)
+                {
                     hi = Some(*r);
                 } else {
                     lo = Some(*r);
@@ -198,7 +209,10 @@ fn search_one(
                     r,
                     log,
                 )?;
-                if cfg.target.passes_with(&sr, cfg.threshold, cfg.ssim_threshold) {
+                if cfg
+                    .target
+                    .passes_with(&sr, cfg.threshold, cfg.ssim_threshold)
+                {
                     hi = Some(r);
                     break;
                 }
@@ -212,7 +226,11 @@ fn search_one(
             for (k, s) in res {
                 cache.insert(k, s);
                 trials.push(s.to_trial(k));
-                if hi.is_none() && cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+                if hi.is_none()
+                    && cfg
+                        .target
+                        .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+                {
                     hi = Some(k);
                 }
             }
@@ -230,9 +248,8 @@ fn search_one(
         }
     };
     // lo 还没落在实测的不达标点上（例如低位全达标），从最低档的 1/4 继续往下探
-    let mut lo = lo.unwrap_or_else(|| {
-        snap_kbps((rates[0] / 4).max(MIN_BITRATE_STEP_KBPS).max(floor))
-    });
+    let mut lo =
+        lo.unwrap_or_else(|| snap_kbps((rates[0] / 4).max(MIN_BITRATE_STEP_KBPS).max(floor)));
     while lo >= MIN_BITRATE_STEP_KBPS && lo < hi {
         if is_cancelled(cfg) {
             return Err(CancelledError.into());
@@ -248,7 +265,10 @@ fn search_one(
             lo,
             log,
         )?;
-        if !cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+        if !cfg
+            .target
+            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+        {
             break;
         }
         hi = lo;
@@ -277,22 +297,33 @@ fn search_one(
         pts.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
         // 去掉重复码率点，保证模型看到的是分散样本
         pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0);
-        if let Some(curve) = fit_rate_curve(&pts) {
-            if let Some(pred) = curve.rate_for(cfg.threshold) {
-                let guess = snap_kbps(pred.round() as u32);
-                if guess > lo && guess < hi && !cache.contains_key(&guess) {
-                    log(&format!(
-                        "   率失真拟合预测 {} kbps 可达 VMAF {:.1}（Vmax={:.1}, p={:.2}）",
-                        guess, cfg.threshold, curve.vmax, curve.p
-                    ));
-                    let s = evaluate(
-                        cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, guess, log,
-                    )?;
-                    if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
-                        hi = guess;
-                    } else {
-                        lo = guess;
-                    }
+        if let Some(curve) = fit_rate_curve(&pts)
+            && let Some(pred) = curve.rate_for(cfg.threshold)
+        {
+            let guess = snap_kbps(pred.round() as u32);
+            if guess > lo && guess < hi && !cache.contains_key(&guess) {
+                log(&format!(
+                    "   率失真拟合预测 {} kbps 可达 VMAF {:.1}（Vmax={:.1}, p={:.2}）",
+                    guess, cfg.threshold, curve.vmax, curve.p
+                ));
+                let s = evaluate(
+                    cfg,
+                    meta,
+                    ref_clip,
+                    tag,
+                    work,
+                    &mut cache,
+                    &mut trials,
+                    guess,
+                    log,
+                )?;
+                if cfg
+                    .target
+                    .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+                {
+                    hi = guess;
+                } else {
+                    lo = guess;
                 }
             }
         }
@@ -326,7 +357,10 @@ fn search_one(
             mid,
             log,
         )?;
-        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+        if cfg
+            .target
+            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+        {
             hi = mid;
         } else {
             lo = mid;
@@ -354,7 +388,10 @@ fn search_one(
             probe,
             log,
         )?;
-        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+        if cfg
+            .target
+            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+        {
             best = probe;
         } else {
             lo = probe;
@@ -374,7 +411,10 @@ fn search_one(
             probe_up,
             log,
         )?;
-        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+        if cfg
+            .target
+            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+        {
             best = probe_up;
         }
     }
@@ -480,11 +520,20 @@ fn search_one_curve(
     log(&format!(
         "   曲线法[选点={}]：先并行探测 {} kbps",
         probe_rule_name(),
-        probes.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" / ")
+        probes
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join(" / ")
     ));
-    let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, &probes, parallel, log)?;
+    let res = eval_points(
+        cfg, meta, ref_clip, tag, work, &cache, &probes, parallel, log,
+    )?;
     for (k, s) in res {
-        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+        if cfg
+            .target
+            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+        {
             last_passing = Some(last_passing.map_or(k, |p| p.min(k)));
         }
         cache.insert(k, s);
@@ -521,9 +570,22 @@ fn search_one_curve(
         }
         log(&format!(
             "   曲线法第{}轮：拟合预测 {} kbps（Vmax={:.1}, p={:.2}）",
-            round + 1, guess, curve.vmax, curve.p
+            round + 1,
+            guess,
+            curve.vmax,
+            curve.p
         ));
-        let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, guess, log)?;
+        let s = evaluate(
+            cfg,
+            meta,
+            ref_clip,
+            tag,
+            work,
+            &mut cache,
+            &mut trials,
+            guess,
+            log,
+        )?;
         if s.vmaf >= cfg.threshold {
             last_passing = Some(guess);
         }
@@ -545,7 +607,10 @@ fn search_one_curve(
     //    误差较大 → 跳过，直接走下面的区间二分。
     //    实测：率失真平台区（如 850~975 VMAF 几乎不变）里逐格微调会把每格都探一遍，
     //    比二分更慢；而二分能跨过平台区直达达标点。
-    if !cfg.target.passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold) {
+    if !cfg
+        .target
+        .passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold)
+    {
         let gap = cfg.threshold - cache[&best].vmaf;
         if gap > 0.0 && gap <= 0.15 {
             // probe 必须独立递增，不能从不变的 best 重算——否则永远探同一格。
@@ -560,8 +625,21 @@ fn search_one_curve(
                 if cache.contains_key(&probe) {
                     continue;
                 }
-                let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log)?;
-                if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+                let s = evaluate(
+                    cfg,
+                    meta,
+                    ref_clip,
+                    tag,
+                    work,
+                    &mut cache,
+                    &mut trials,
+                    probe,
+                    log,
+                )?;
+                if cfg
+                    .target
+                    .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+                {
                     best = probe;
                     break;
                 }
@@ -577,20 +655,38 @@ fn search_one_curve(
         if probe >= best || probe < floor || cache.contains_key(&probe) {
             break;
         }
-        let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log)?;
-        if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+        let s = evaluate(
+            cfg,
+            meta,
+            ref_clip,
+            tag,
+            work,
+            &mut cache,
+            &mut trials,
+            probe,
+            log,
+        )?;
+        if cfg
+            .target
+            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+        {
             best = probe;
             last_passing = Some(probe);
         } else {
             break;
         }
     }
-    if !cfg.target.passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold) {
+    if !cfg
+        .target
+        .passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold)
+    {
         // 插值+微调+复验都没找到达标点：用 cache 里已有的达标/不达标点做区间二分兜底。
         log("   曲线法未找到达标点，改用已测区间二分");
         let mut hi = cache
             .iter()
-            .filter(|(k, s)| **k > best && cfg.target.passes_with(s, cfg.threshold, cfg.ssim_threshold))
+            .filter(|(k, s)| {
+                **k > best && cfg.target.passes_with(s, cfg.threshold, cfg.ssim_threshold)
+            })
             .map(|(k, _)| *k)
             .min()
             .unwrap_or_else(|| last_passing.filter(|&p| p > best).unwrap_or(cap));
@@ -607,8 +703,21 @@ fn search_one_curve(
                     break;
                 }
             }
-            let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, mid, log)?;
-            if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+            let s = evaluate(
+                cfg,
+                meta,
+                ref_clip,
+                tag,
+                work,
+                &mut cache,
+                &mut trials,
+                mid,
+                log,
+            )?;
+            if cfg
+                .target
+                .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            {
                 last_passing = Some(mid);
                 hi = mid;
             } else {
@@ -655,14 +764,14 @@ where
         ));
         cfg.clip = new_clip;
     }
-    if let Some(rc) = cfg.random {
-        if rc.count as f64 * cfg.clip > meta.duration {
-            log(&format!(
-                "随机 {} 段 × {:.1}s 超过片长 {:.1}s，改用全片采样",
-                rc.count, cfg.clip, meta.duration
-            ));
-            cfg.clip = meta.duration;
-        }
+    if let Some(rc) = cfg.random
+        && rc.count as f64 * cfg.clip > meta.duration
+    {
+        log(&format!(
+            "随机 {} 段 × {:.1}s 超过片长 {:.1}s，改用全片采样",
+            rc.count, cfg.clip, meta.duration
+        ));
+        cfg.clip = meta.duration;
     }
 
     if let Some(rc) = cfg.random {
@@ -742,7 +851,9 @@ where
         match one {
             Ok((kbps, score, trials)) => {
                 hint = Some(kbps);
-                let pass = cfg.target.passes_with(&score, cfg.threshold, cfg.ssim_threshold);
+                let pass = cfg
+                    .target
+                    .passes_with(&score, cfg.threshold, cfg.ssim_threshold);
                 log(&format!(
                     "  => {} {} kbps, {}",
                     if pass { "达标" } else { "未达标" },

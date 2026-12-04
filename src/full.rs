@@ -16,7 +16,6 @@ use crate::probe::{VmafLog, combine_psnr, parse_ssim, parse_xpsnr};
 use crate::sys::new_temp_dir;
 use crate::util::{MIN_BITRATE_STEP_KBPS, fmt_time};
 
-
 /// 整片压缩 + 全片测量的结果。
 #[derive(Clone, Debug)]
 pub struct FullReport {
@@ -167,10 +166,10 @@ pub fn kbps_from_output_name(p: &Path) -> Option<u32> {
     let parts: Vec<&str> = stem.rsplit('_').collect();
     for part in parts.iter().take(2).filter(|s| s.contains('-')) {
         for tok in part.split('-') {
-            if let Ok(v) = tok.parse::<u32>() {
-                if v >= MIN_BITRATE_STEP_KBPS {
-                    return Some(v);
-                }
+            if let Ok(v) = tok.parse::<u32>()
+                && v >= MIN_BITRATE_STEP_KBPS
+            {
+                return Some(v);
             }
         }
     }
@@ -200,7 +199,9 @@ pub fn parse_ffmpeg_progress(block: &str, duration: f64) -> Option<EncodeProgres
     let mut speed = None;
     let mut saw_progress = false;
     for line in block.lines() {
-        let Some((k, v)) = line.split_once('=') else { continue };
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
         let v = v.trim();
         match k {
             "out_time_us" => time_us = v.parse().unwrap_or(0),
@@ -335,7 +336,8 @@ pub fn encode_full(
             .arg("-metadata:s:v:0")
             .arg(format!("BPS={}", kbps.saturating_mul(1000)));
         if let Some(a) = audio_kbps {
-            cmd.arg("-metadata:s:a:0").arg(format!("BPS={}", a.saturating_mul(1000)));
+            cmd.arg("-metadata:s:a:0")
+                .arg(format!("BPS={}", a.saturating_mul(1000)));
         }
         cmd.arg("-y").arg(out);
         cmd
@@ -367,7 +369,9 @@ pub fn encode_full(
                 return Ok(());
             }
             Err(e) => {
-                if stop_requested() { return Err(e); }
+                if stop_requested() {
+                    return Err(e);
+                }
                 last_err = Some(e)
             }
         }
@@ -400,10 +404,7 @@ pub fn full_verify(
     encode_full(cfg, kbps, out, log, &|p| {
         let speed = p.speed.map(|s| format!(" · {s:.1}x")).unwrap_or_default();
         match p.kbps {
-            Some(k) => log(&format!(
-                "整片压缩 {:.0}% · {k} kbps{speed}",
-                p.pct * 100.0
-            )),
+            Some(k) => log(&format!("整片压缩 {:.0}% · {k} kbps{speed}", p.pct * 100.0)),
             None => log(&format!("整片压缩 {:.0}%{speed}", p.pct * 100.0)),
         }
     })?;
@@ -641,8 +642,7 @@ fn measure_impl(
     if let Some(sec) = max_seconds {
         cmd.arg("-t").arg(format!("{sec:.3}"));
     }
-    cmd.arg("-i")
-        .arg(enc);
+    cmd.arg("-i").arg(enc);
     if let Some(sec) = start_seconds.filter(|s| *s > 0.0) {
         cmd.arg("-ss").arg(format!("{sec:.3}"));
     }
@@ -708,7 +708,8 @@ fn measure_impl(
 /// 时长优先用 ffprobe 读编码文件真实值；探测失败回退到传入的名义时长。
 /// 不能只用 cfg.clip：片长不足时 effective_clip 会缩短片段，名义时长偏大 → 码率被低估。
 pub(crate) fn clip_actual_kbps(path: &Path, seconds: f64, ffprobe: Option<&Path>) -> u32 {
-    if !(seconds > 0.0) {
+    // NaN 与非正值都视为无效时长（与 `!(seconds > 0.0)` 语义一致）
+    if seconds.is_nan() || seconds <= 0.0 {
         return 0;
     }
     let actual_sec = ffprobe
@@ -724,12 +725,23 @@ pub(crate) fn clip_actual_kbps(path: &Path, seconds: f64, ffprobe: Option<&Path>
 /// 只探测媒体时长的轻量封装（ffprobe -show_entries format=duration）。
 fn probe_duration(ffprobe: &Path, path: &Path) -> Option<f64> {
     let out = crate::new_cmd(ffprobe)
-        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .args([
+            "-v",
+            "error",
+            "-show_entries",
+            "format=duration",
+            "-of",
+            "default=nw=1:nk=1",
+        ])
         .arg(path)
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().filter(|d| *d > 0.0)
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<f64>()
+        .ok()
+        .filter(|d| *d > 0.0)
 }

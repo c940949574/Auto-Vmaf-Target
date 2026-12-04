@@ -7,7 +7,6 @@ use anyhow::{Result, bail};
 use crate::config::{Meta, RandomClips, RatePlan, SamplingPlan, SearchConfig};
 use crate::util::{auto_cap_kbps, coarse_rates, fmt_time, parse_time, snap_kbps, splitmix64};
 
-
 /// 片段长度超过片长时改用全片采样，避免只取一半或越界。
 pub fn effective_clip(meta: &Meta, clip: f64) -> f64 {
     if meta.duration < clip + 1.0 {
@@ -22,7 +21,8 @@ pub fn effective_clip(meta: &Meta, clip: f64) -> f64 {
 pub fn random_starts(duration: f64, clip: f64, rc: RandomClips) -> Vec<f64> {
     let span = duration - clip;
     // 单段超长、片长不够、段数×片长超出 → 都退化为全片单点采样
-    if !(span > 0.0) || rc.count as f64 * clip > duration {
+    // span 为 NaN 或非正、或分段超出片长，都退化为单点
+    if span.is_nan() || span <= 0.0 || rc.count as f64 * clip > duration {
         return vec![0.0];
     }
     let count = rc.count.max(1);

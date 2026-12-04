@@ -288,8 +288,13 @@ fn main() -> Result<()> {
         println!("FFmpeg : {}", version_line(&ffmpeg));
         println!("输入   : {}", input.display());
         let is_video = autovmaftarget::audio::has_video_stream(&ffprobe, &input);
-        let target = autovmaftarget::audio::AudioTarget::parse(&args.audio_target)
-            .ok_or_else(|| anyhow!("未知压缩目标 {}，可选 audio / video / both", args.audio_target))?;
+        let target =
+            autovmaftarget::audio::AudioTarget::parse(&args.audio_target).ok_or_else(|| {
+                anyhow!(
+                    "未知压缩目标 {}，可选 audio / video / both",
+                    args.audio_target
+                )
+            })?;
         if target != autovmaftarget::audio::AudioTarget::Audio && !is_video {
             bail!("--audio-target {} 需要视频输入", target.as_str());
         }
@@ -309,11 +314,14 @@ fn main() -> Result<()> {
         }
         println!("目标   : {}", target.label());
         if is_video {
-            println!("检测到视频：{}", match target {
-                autovmaftarget::audio::AudioTarget::Audio => "画面 stream copy，只换音轨",
-                autovmaftarget::audio::AudioTarget::Video => "画面按码率重编，音轨原样 copy",
-                autovmaftarget::audio::AudioTarget::Both => "画面重编 + 音轨换成 opus",
-            });
+            println!(
+                "检测到视频：{}",
+                match target {
+                    autovmaftarget::audio::AudioTarget::Audio => "画面 stream copy，只换音轨",
+                    autovmaftarget::audio::AudioTarget::Video => "画面按码率重编，音轨原样 copy",
+                    autovmaftarget::audio::AudioTarget::Both => "画面重编 + 音轨换成 opus",
+                }
+            );
         }
 
         let need_audio = target != autovmaftarget::audio::AudioTarget::Video;
@@ -326,10 +334,15 @@ fn main() -> Result<()> {
                     warning: None,
                 },
                 None => {
-                    let r = autovmaftarget::audio::analyze_file(&ffmpeg, &input, args.audio_seconds)?;
+                    let r =
+                        autovmaftarget::audio::analyze_file(&ffmpeg, &input, args.audio_seconds)?;
                     println!(
                         "频谱   : 平坦度 {:.5} | 12k+ {:.4} | 8k+ {:.4} | 过零率 {:.0}/s | 质心 {:.0}Hz",
-                        r.features.flatness, r.features.hf12k, r.features.hf8k, r.features.zcr, r.features.centroid
+                        r.features.flatness,
+                        r.features.hf12k,
+                        r.features.hf8k,
+                        r.features.zcr,
+                        r.features.centroid
                     );
                     println!("推荐   : {} kbps（依据：{}）", r.kbps, r.reason);
                     if let Some(w) = &r.warning {
@@ -431,7 +444,9 @@ fn main() -> Result<()> {
             cancel: None,
         };
         let out = args.audio_out.clone().unwrap_or_else(|| {
-            autovmaftarget::audio::default_target_output(&input, target, &cfg.codec, v_kbps, rec.kbps)
+            autovmaftarget::audio::default_target_output(
+                &input, target, &cfg.codec, v_kbps, rec.kbps,
+            )
         });
         let logger = |s: &str| println!("  {s}");
         autovmaftarget::audio::process_video(
@@ -446,16 +461,16 @@ fn main() -> Result<()> {
             &|p| {
                 let speed = p.speed.map(|s| format!(" · {s:.1}x")).unwrap_or_default();
                 match p.kbps {
-                    Some(k) => logger(&format!(
-                        "压缩 {:.0}% · {k} kbps{speed}",
-                        p.pct * 100.0
-                    )),
+                    Some(k) => logger(&format!("压缩 {:.0}% · {k} kbps{speed}", p.pct * 100.0)),
                     None => logger(&format!("压缩 {:.0}%{speed}", p.pct * 100.0)),
                 }
             },
         )?;
         let (v_actual, a_actual) = autovmaftarget::probe_av_kbps(&ffprobe, &out);
-        let show = |v: Option<u32>| v.map(|k| format!("{k} kbps")).unwrap_or_else(|| "未知".into());
+        let show = |v: Option<u32>| {
+            v.map(|k| format!("{k} kbps"))
+                .unwrap_or_else(|| "未知".into())
+        };
         println!(
             "成品实际码率：画面 {} / 音轨 {}（目标：画面 {} kbps / 音轨 {} kbps）",
             show(v_actual),
@@ -507,255 +522,256 @@ fn main() -> Result<()> {
             bail!("输入文件不存在: {}", input.display());
         }
 
-    let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
-    println!("FFmpeg : {}", version_line(&ffmpeg));
-    println!("FFprobe: {}", ffprobe.display());
-    let target = TargetMetric::parse(&args.metric)
-        .ok_or_else(|| anyhow!("未知判定指标 {}，可选 vmaf / ssim / both", args.metric))?;
-    let avail = autovmaftarget::detect_metrics(&ffmpeg);
-    let need_ssim = !args.no_ssim || target.needs_ssim();
-    if target.needs_ssim() && !avail.ssim {
-        bail!("该 ffmpeg 不带 ssim 滤镜，无法按 SSIM 判定；改用 --metric vmaf 或换带 ssim 的构建");
-    }
-    let metrics = autovmaftarget::MetricSet {
-        xpsnr: args.xpsnr && avail.xpsnr,
-        psnr: !args.no_psnr && avail.psnr,
-        ssim: need_ssim && avail.ssim,
-    };
-    if !args.no_psnr && !avail.psnr {
-        println!("注意   : 该 ffmpeg 的 libvmaf 不带 psnr 特征，PSNR 已跳过");
-    }
-    if need_ssim && !avail.ssim {
-        println!("注意   : 该 ffmpeg 不带 ssim 滤镜，SSIM 已跳过");
-    }
-    if args.xpsnr && !avail.xpsnr {
-        println!("注意   : 该 ffmpeg 不带 xpsnr 滤镜，XPSNR 已跳过");
-    }
-    println!(
-        "编码器 : {} | preset {} | 模型 {} | 判定 {}（VMAF ≥ {} / SSIM ≥ {}，片段每 {} 帧取 1） | {}",
-        args.codec,
-        if args.preset.trim().is_empty() {
-            format!("{}（默认）", default_preset(&args.codec))
-        } else {
-            args.preset.clone()
-        },
-        args.model,
-        target.label(),
-        args.threshold,
-        args.ssim_threshold,
-        args.clip_skip,
-        metrics.describe()
-    );
-
-    let cfg = SearchConfig {
-        input: input.clone(),
-        ffmpeg,
-        ffprobe,
-        at: args.at.clone(),
-        center: !args.no_center,
-        clip: args.clip,
-        threshold: args.threshold,
-        ssim_threshold: args.ssim_threshold,
-        model: args.model.clone(),
-        codec: args.codec.clone(),
-        preset: args.preset.clone(),
-        tune: args.tune.clone(),
-        bitrate_min: args.bitrate_min,
-        bitrate_max: args.bitrate_max,
-        max_iter: args.max_iter,
-        parallel: args.parallel,
-        metrics,
-        target,
-        clip_skip: args.clip_skip,
-        full_measure_start: if args.full_measure_start > 0.0 {
-            Some(args.full_measure_start)
-        } else {
-            None
-        },
-        full_measure_sec: if args.full_measure_sec > 0.0 {
-            Some(args.full_measure_sec)
-        } else {
-            None
-        },
-        random: (args.random_clips > 0)
-            .then(|| autovmaftarget::RandomClips::new(args.random_clips, args.seed)),
-        ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),
-        use_curve: !args.binary,
-        cancel: None,
-    };
-
-    if args.dry_run {
-        cfg.validate()?;
-        let meta = autovmaftarget::probe_video(&cfg.ffprobe, &cfg.input)?;
-        println!("视频   : {}", video_line(&meta, args.bitrate_max));
-
-        let mut clip = autovmaftarget::effective_clip(&meta, cfg.clip);
-        if (clip - cfg.clip).abs() > 1e-9 {
-            println!(
-                "片段   : {:.1}s → {:.1}s（超过片长，改用全片）",
-                cfg.clip, clip
+        let (ffmpeg, ffprobe) = find_ffmpeg(args.ffmpeg.as_deref())?;
+        println!("FFmpeg : {}", version_line(&ffmpeg));
+        println!("FFprobe: {}", ffprobe.display());
+        let target = TargetMetric::parse(&args.metric)
+            .ok_or_else(|| anyhow!("未知判定指标 {}，可选 vmaf / ssim / both", args.metric))?;
+        let avail = autovmaftarget::detect_metrics(&ffmpeg);
+        let need_ssim = !args.no_ssim || target.needs_ssim();
+        if target.needs_ssim() && !avail.ssim {
+            bail!(
+                "该 ffmpeg 不带 ssim 滤镜，无法按 SSIM 判定；改用 --metric vmaf 或换带 ssim 的构建"
             );
         }
-        if let Some(rc) = cfg.random {
-            if rc.count as f64 * clip > meta.duration {
+        let metrics = autovmaftarget::MetricSet {
+            xpsnr: args.xpsnr && avail.xpsnr,
+            psnr: !args.no_psnr && avail.psnr,
+            ssim: need_ssim && avail.ssim,
+        };
+        if !args.no_psnr && !avail.psnr {
+            println!("注意   : 该 ffmpeg 的 libvmaf 不带 psnr 特征，PSNR 已跳过");
+        }
+        if need_ssim && !avail.ssim {
+            println!("注意   : 该 ffmpeg 不带 ssim 滤镜，SSIM 已跳过");
+        }
+        if args.xpsnr && !avail.xpsnr {
+            println!("注意   : 该 ffmpeg 不带 xpsnr 滤镜，XPSNR 已跳过");
+        }
+        println!(
+            "编码器 : {} | preset {} | 模型 {} | 判定 {}（VMAF ≥ {} / SSIM ≥ {}，片段每 {} 帧取 1） | {}",
+            args.codec,
+            if args.preset.trim().is_empty() {
+                format!("{}（默认）", default_preset(&args.codec))
+            } else {
+                args.preset.clone()
+            },
+            args.model,
+            target.label(),
+            args.threshold,
+            args.ssim_threshold,
+            args.clip_skip,
+            metrics.describe()
+        );
+
+        let cfg = SearchConfig {
+            input: input.clone(),
+            ffmpeg,
+            ffprobe,
+            at: args.at.clone(),
+            center: !args.no_center,
+            clip: args.clip,
+            threshold: args.threshold,
+            ssim_threshold: args.ssim_threshold,
+            model: args.model.clone(),
+            codec: args.codec.clone(),
+            preset: args.preset.clone(),
+            tune: args.tune.clone(),
+            bitrate_min: args.bitrate_min,
+            bitrate_max: args.bitrate_max,
+            max_iter: args.max_iter,
+            parallel: args.parallel,
+            metrics,
+            target,
+            clip_skip: args.clip_skip,
+            full_measure_start: if args.full_measure_start > 0.0 {
+                Some(args.full_measure_start)
+            } else {
+                None
+            },
+            full_measure_sec: if args.full_measure_sec > 0.0 {
+                Some(args.full_measure_sec)
+            } else {
+                None
+            },
+            random: (args.random_clips > 0)
+                .then(|| autovmaftarget::RandomClips::new(args.random_clips, args.seed)),
+            ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),
+            use_curve: !args.binary,
+            cancel: None,
+        };
+
+        if args.dry_run {
+            cfg.validate()?;
+            let meta = autovmaftarget::probe_video(&cfg.ffprobe, &cfg.input)?;
+            println!("视频   : {}", video_line(&meta, args.bitrate_max));
+
+            let mut clip = autovmaftarget::effective_clip(&meta, cfg.clip);
+            if (clip - cfg.clip).abs() > 1e-9 {
+                println!(
+                    "片段   : {:.1}s → {:.1}s（超过片长，改用全片）",
+                    cfg.clip, clip
+                );
+            }
+            if let Some(rc) = cfg.random
+                && rc.count as f64 * clip > meta.duration
+            {
                 println!(
                     "随机   : {} 段 × {:.1}s 超过片长 {:.1}s，改用全片采样",
                     rc.count, clip, meta.duration
                 );
                 clip = meta.duration;
             }
-        }
-        let mut dry_cfg = cfg.clone();
-        dry_cfg.clip = clip;
-        let mut auto_seed = false;
-        if let Some(rc) = dry_cfg.random {
-            let seed = autovmaftarget::resolve_seed(rc.seed);
-            auto_seed = seed != rc.seed;
-            dry_cfg.random = Some(autovmaftarget::RandomClips { seed, ..rc });
-        }
-
-        let plan = autovmaftarget::sampling_plan(&dry_cfg, &meta)?;
-        for note in &plan.skipped {
-            println!("{note}");
-        }
-        if plan.times.is_empty() {
-            bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
-        }
-        if let Some(rc) = dry_cfg.random {
-            println!(
-                "随机   : {} 段 × {:.1}s，seed {}{}｜分层随机，忽略 --at/--center",
-                rc.count.max(1),
-                cfg.clip,
-                rc.seed,
-                if auto_seed {
-                    "（本次自动生成，想复现就传这个值）"
-                } else {
-                    ""
-                }
-            );
-        }
-        println!("\n采样计划（{} 段 × {:.1}s）", plan.times.len(), clip);
-        for (i, (label, start)) in plan.times.iter().enumerate() {
-            println!(
-                "  {}. {:<12} {} ~ {}",
-                i + 1,
-                label,
-                autovmaftarget::fmt_time(*start),
-                autovmaftarget::fmt_time(*start + clip)
-            );
-        }
-
-        let rates = autovmaftarget::bitrate_plan(&dry_cfg, &meta)?;
-        println!(
-            "\n码率候选（{} 档）: {}",
-            rates.rates.len(),
-            rates
-                .rates
-                .iter()
-                .map(|r| r.to_string())
-                .collect::<Vec<_>>()
-                .join(" → ")
-        );
-        println!(
-            "上限 {} / 下限 {} kbps | 判定 {}（VMAF ≥ {} / SSIM ≥ {}，片段每 {} 帧取 1） | 模型 {}",
-            rates.cap,
-            rates.floor,
-            cfg.target.label(),
-            cfg.threshold,
-            cfg.ssim_threshold,
-            cfg.clip_skip,
-            cfg.model
-        );
-        println!("\n--dry-run：以上只是计划，未执行任何编码。");
-        continue;
-    }
-
-    let outcome = run_search(&cfg, |s| println!("{s}"), |_| {})?;
-    let (meta, rows) = (outcome.meta, outcome.rows);
-    if outcome.cancelled {
-        println!("已停止，保留 {} 段已完成结果", rows.len());
-    }
-    println!("\n视频   : {}", video_line(&meta, args.bitrate_max));
-
-    let out = args
-        .out
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(format!("AutoVmafTarget_result_{}.csv", stamp())));
-    write_csv(&out, &rows)?;
-
-    println!("\n===== 结果 =====");
-    println!("CSV: {}", out.display());
-    for r in &rows {
-        let mut extra = String::new();
-        if let Some(x) = r.xpsnr {
-            extra.push_str(&format!(", XPSNR {x:.2}"));
-        }
-        if let Some(p) = r.psnr {
-            extra.push_str(&format!(", PSNR {p:.2}"));
-        }
-        if let Some(s) = r.ssim {
-            extra.push_str(&format!(", SSIM {s:.4}"));
-        }
-        println!(
-            "  {:>12}: 目标 {} kbps / 实际 {} kbps (VMAF {:.3}{extra}, {})",
-            r.label,
-            r.kbps,
-            r.actual_kbps,
-            r.vmaf,
-            if r.pass { "达标" } else { "未达标" }
-        );
-    }
-    match global_recommendation(&rows) {
-        Some(best) => println!("全局建议码率（取达标片段的最大值）: {best} kbps"),
-        None => println!("所有样本均未达标；请提高 --bitrate-max 或降低 --threshold"),
-    }
-    if let Some(warn) = autovmaftarget::recommendation_caveat(&rows) {
-        println!("{warn}");
-    }
-
-    if args.full {
-        let kbps = match global_recommendation(&rows) {
-            Some(b) => b,
-            None => {
-                let plan = autovmaftarget::bitrate_plan(&cfg, &meta)?;
-                println!(
-                    "\n没有达标片段，整片压缩改用搜索上限 {} kbps（结果必然未达标）",
-                    plan.cap
-                );
-                plan.cap
+            let mut dry_cfg = cfg.clone();
+            dry_cfg.clip = clip;
+            let mut auto_seed = false;
+            if let Some(rc) = dry_cfg.random {
+                let seed = autovmaftarget::resolve_seed(rc.seed);
+                auto_seed = seed != rc.seed;
+                dry_cfg.random = Some(autovmaftarget::RandomClips { seed, ..rc });
             }
-        };
-        let out = args
-            .full_out
-            .clone()
-            .unwrap_or_else(|| autovmaftarget::default_full_output(&cfg.input, &cfg.codec, kbps));
-        println!("\n===== 整片压缩 =====");
-        let report = if let Some(a_kbps) = args.full_audio_kbps {
-            // 画面按搜索结果重编、音轨锁到指定 opus 码率（如 75k）
-            autovmaftarget::audio::process_video(
-                &cfg.ffmpeg,
-                &cfg.ffprobe,
-                &cfg,
-                kbps,
-                a_kbps,
-                autovmaftarget::audio::AudioTarget::Both,
-                &out,
-                &|s| println!("{s}"),
-                &|p| {
-                    if let Some(k) = p.kbps {
-                        println!("整片压缩 {:.0}% · {k} kbps", p.pct * 100.0);
+
+            let plan = autovmaftarget::sampling_plan(&dry_cfg, &meta)?;
+            for note in &plan.skipped {
+                println!("{note}");
+            }
+            if plan.times.is_empty() {
+                bail!("没有可用采样片段（视频过短），请用 --at 指定更早的起点");
+            }
+            if let Some(rc) = dry_cfg.random {
+                println!(
+                    "随机   : {} 段 × {:.1}s，seed {}{}｜分层随机，忽略 --at/--center",
+                    rc.count.max(1),
+                    cfg.clip,
+                    rc.seed,
+                    if auto_seed {
+                        "（本次自动生成，想复现就传这个值）"
+                    } else {
+                        ""
                     }
-                },
-            )?;
-            autovmaftarget::full_measure_only(&cfg, &out, Some(kbps), args.full_skip, &|s| {
-                println!("{s}")
-            })?
-        } else {
-            autovmaftarget::full_verify(&cfg, kbps, &out, args.full_skip, &|s| println!("{s}"))?
-        };
-        println!("{}", report.summary());
-        println!("文件: {}", report.output.display());
-    }
+                );
+            }
+            println!("\n采样计划（{} 段 × {:.1}s）", plan.times.len(), clip);
+            for (i, (label, start)) in plan.times.iter().enumerate() {
+                println!(
+                    "  {}. {:<12} {} ~ {}",
+                    i + 1,
+                    label,
+                    autovmaftarget::fmt_time(*start),
+                    autovmaftarget::fmt_time(*start + clip)
+                );
+            }
+
+            let rates = autovmaftarget::bitrate_plan(&dry_cfg, &meta)?;
+            println!(
+                "\n码率候选（{} 档）: {}",
+                rates.rates.len(),
+                rates
+                    .rates
+                    .iter()
+                    .map(|r| r.to_string())
+                    .collect::<Vec<_>>()
+                    .join(" → ")
+            );
+            println!(
+                "上限 {} / 下限 {} kbps | 判定 {}（VMAF ≥ {} / SSIM ≥ {}，片段每 {} 帧取 1） | 模型 {}",
+                rates.cap,
+                rates.floor,
+                cfg.target.label(),
+                cfg.threshold,
+                cfg.ssim_threshold,
+                cfg.clip_skip,
+                cfg.model
+            );
+            println!("\n--dry-run：以上只是计划，未执行任何编码。");
+            continue;
+        }
+
+        let outcome = run_search(&cfg, |s| println!("{s}"), |_| {})?;
+        let (meta, rows) = (outcome.meta, outcome.rows);
+        if outcome.cancelled {
+            println!("已停止，保留 {} 段已完成结果", rows.len());
+        }
+        println!("\n视频   : {}", video_line(&meta, args.bitrate_max));
+
+        let out = args
+            .out
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(format!("AutoVmafTarget_result_{}.csv", stamp())));
+        write_csv(&out, &rows)?;
+
+        println!("\n===== 结果 =====");
+        println!("CSV: {}", out.display());
+        for r in &rows {
+            let mut extra = String::new();
+            if let Some(x) = r.xpsnr {
+                extra.push_str(&format!(", XPSNR {x:.2}"));
+            }
+            if let Some(p) = r.psnr {
+                extra.push_str(&format!(", PSNR {p:.2}"));
+            }
+            if let Some(s) = r.ssim {
+                extra.push_str(&format!(", SSIM {s:.4}"));
+            }
+            println!(
+                "  {:>12}: 目标 {} kbps / 实际 {} kbps (VMAF {:.3}{extra}, {})",
+                r.label,
+                r.kbps,
+                r.actual_kbps,
+                r.vmaf,
+                if r.pass { "达标" } else { "未达标" }
+            );
+        }
+        match global_recommendation(&rows) {
+            Some(best) => println!("全局建议码率（取达标片段的最大值）: {best} kbps"),
+            None => println!("所有样本均未达标；请提高 --bitrate-max 或降低 --threshold"),
+        }
+        if let Some(warn) = autovmaftarget::recommendation_caveat(&rows) {
+            println!("{warn}");
+        }
+
+        if args.full {
+            let kbps = match global_recommendation(&rows) {
+                Some(b) => b,
+                None => {
+                    let plan = autovmaftarget::bitrate_plan(&cfg, &meta)?;
+                    println!(
+                        "\n没有达标片段，整片压缩改用搜索上限 {} kbps（结果必然未达标）",
+                        plan.cap
+                    );
+                    plan.cap
+                }
+            };
+            let out = args.full_out.clone().unwrap_or_else(|| {
+                autovmaftarget::default_full_output(&cfg.input, &cfg.codec, kbps)
+            });
+            println!("\n===== 整片压缩 =====");
+            let report = if let Some(a_kbps) = args.full_audio_kbps {
+                // 画面按搜索结果重编、音轨锁到指定 opus 码率（如 75k）
+                autovmaftarget::audio::process_video(
+                    &cfg.ffmpeg,
+                    &cfg.ffprobe,
+                    &cfg,
+                    kbps,
+                    a_kbps,
+                    autovmaftarget::audio::AudioTarget::Both,
+                    &out,
+                    &|s| println!("{s}"),
+                    &|p| {
+                        if let Some(k) = p.kbps {
+                            println!("整片压缩 {:.0}% · {k} kbps", p.pct * 100.0);
+                        }
+                    },
+                )?;
+                autovmaftarget::full_measure_only(&cfg, &out, Some(kbps), args.full_skip, &|s| {
+                    println!("{s}")
+                })?
+            } else {
+                autovmaftarget::full_verify(&cfg, kbps, &out, args.full_skip, &|s| println!("{s}"))?
+            };
+            println!("{}", report.summary());
+            println!("文件: {}", report.output.display());
+        }
     }
     Ok(())
 }
@@ -810,9 +826,12 @@ mod args_tests {
     #[test]
     fn test_full_measure_options() {
         let a = parse(&[
-            "--full-measure-start", "120.5",
-            "--full-measure-sec", "0",
-            "--full-skip", "5",
+            "--full-measure-start",
+            "120.5",
+            "--full-measure-sec",
+            "0",
+            "--full-skip",
+            "5",
         ]);
         assert_eq!(a.full_measure_start, 120.5);
         assert_eq!(a.full_measure_sec, 0.0, "0 = 测到片尾");
@@ -822,8 +841,10 @@ mod args_tests {
     #[test]
     fn test_temp_dir_and_ffmpeg_extra() {
         let a = parse(&[
-            "--temp-dir", "D:/VideoTemp",
-            "--ffmpeg-extra", "-x264-params keyint=30:min-keyint=30",
+            "--temp-dir",
+            "D:/VideoTemp",
+            "--ffmpeg-extra",
+            "-x264-params keyint=30:min-keyint=30",
         ]);
         assert_eq!(a.temp_dir, Some(PathBuf::from("D:/VideoTemp")));
         assert_eq!(a.ffmpeg_extra, "-x264-params keyint=30:min-keyint=30");
@@ -843,8 +864,13 @@ mod args_tests {
     #[test]
     fn test_audio_mode_options() {
         let a = parse(&[
-            "--audio", "--audio-target", "both", "--audio-kbps", "96",
-            "--full-audio-kbps", "75",
+            "--audio",
+            "--audio-target",
+            "both",
+            "--audio-kbps",
+            "96",
+            "--full-audio-kbps",
+            "75",
         ]);
         assert!(a.audio);
         assert_eq!(a.audio_target, "both");
@@ -855,9 +881,12 @@ mod args_tests {
     #[test]
     fn test_input_dir_and_out_paths() {
         let a = parse(&[
-            "--input-dir", "D:/clips",
-            "--out", "result.csv",
-            "--full-out", "D:/out.mkv",
+            "--input-dir",
+            "D:/clips",
+            "--out",
+            "result.csv",
+            "--full-out",
+            "D:/out.mkv",
         ]);
         assert_eq!(a.input_dir, Some(PathBuf::from("D:/clips")));
         assert_eq!(a.out, Some(PathBuf::from("result.csv")));

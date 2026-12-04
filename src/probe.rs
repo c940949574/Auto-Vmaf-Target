@@ -6,14 +6,15 @@ use anyhow::{Result, anyhow};
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fs;
-use std::io::BufRead;
 use std::path::Path;
 
 use crate::config::{EncoderInfo, EncoderKind, MetricSet, ModelInfo, SearchConfig};
 use crate::control::stop_requested;
-use crate::encoder::{MODEL_CANDIDATES, encoder_label, is_hw_encoder, is_software_encoder, rate_control_args, tuning_args};
+use crate::encoder::{
+    MODEL_CANDIDATES, encoder_label, is_hw_encoder, is_software_encoder, rate_control_args,
+    tuning_args,
+};
 use crate::ffmpeg::{run_cmd, run_timeout};
-
 
 #[derive(Deserialize)]
 pub(crate) struct VmafLog {
@@ -48,10 +49,10 @@ pub fn detect_encoders(ffmpeg: &Path) -> Vec<EncoderInfo> {
             } else {
                 None
             };
-            if let Some(k) = kind {
-                if !names.iter().any(|(n, _)| n == name) {
-                    names.push((name.to_string(), k));
-                }
+            if let Some(k) = kind
+                && !names.iter().any(|(n, _)| n == name)
+            {
+                names.push((name.to_string(), k));
             }
         }
     }
@@ -269,7 +270,9 @@ pub fn encode_clip(cfg: &SearchConfig, ref_clip: &Path, kbps: u32, out: &Path) -
             Err(e) => {
                 // 强停 kill 掉 ffmpeg 后会走到这里；停止中不能再降级重试，
                 // 否则又 spawn 下一个 ffmpeg，用户要反复点「立即终止」
-                if stop_requested() { return Err(e); }
+                if stop_requested() {
+                    return Err(e);
+                }
                 last_err = Some(e)
             }
         }

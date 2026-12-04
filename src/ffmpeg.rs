@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use serde::Deserialize;
 use std::fs;
-use std::io::{BufRead, Read};
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
@@ -14,7 +14,6 @@ use crate::config::Meta;
 use crate::control::{PidGuard, ensure_not_stopped, stop_requested};
 use crate::encoder::FFMPEG_CANDIDATES;
 use crate::util::parse_ratio;
-
 
 #[derive(Deserialize)]
 struct ProbeOut {
@@ -44,7 +43,9 @@ struct ProbeFormat {
 
 pub(crate) fn run_cmd(cmd: &mut Command) -> Result<Output> {
     ensure_not_stopped()?;
-    cmd.stdout(Stdio::piped()).stderr(Stdio::piped()).stdin(Stdio::null());
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
     let child = cmd
         .spawn()
         .with_context(|| format!("无法启动命令: {cmd:?}"))?;
@@ -61,7 +62,9 @@ pub(crate) fn run_cmd(cmd: &mut Command) -> Result<Output> {
 }
 
 pub(crate) fn run_timeout(mut cmd: Command, secs: u64) -> Option<Output> {
-    if stop_requested() { return None; }
+    if stop_requested() {
+        return None;
+    }
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
@@ -138,10 +141,10 @@ pub(crate) fn resolve_ffprobe(ffmpeg: &Path) -> Option<PathBuf> {
 }
 
 pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
-    if let Some(p) = explicit {
-        if !p.is_file() {
-            bail!("--ffmpeg 指向的文件不存在: {}", p.display());
-        }
+    if let Some(p) = explicit
+        && !p.is_file()
+    {
+        bail!("--ffmpeg 指向的文件不存在: {}", p.display());
     }
     let mut candidates: Vec<PathBuf> = match explicit {
         Some(p) => vec![p.to_path_buf()],

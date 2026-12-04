@@ -7,8 +7,6 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Mutex;
 
-
-
 /// 全局 TEMP_ROOT 是进程级状态，并行测试会互相踩；所有改它的测试都先拿这把锁。
 #[cfg(test)]
 pub(crate) static TEMP_ROOT_LOCK: Mutex<()> = Mutex::new(());
@@ -32,19 +30,19 @@ pub fn temp_root() -> PathBuf {
             return p;
         }
     }
-    if let Ok(g) = TEMP_ROOT.lock() {
-        if let Some(p) = g.as_ref() {
-            return p.clone();
-        }
+    if let Ok(g) = TEMP_ROOT.lock()
+        && let Some(p) = g.as_ref()
+    {
+        return p.clone();
     }
     #[cfg(target_os = "android")]
     if let Some(p) = crate::gui_app::android_files_dir() {
         return p.join("VideoTemp");
     }
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("VideoTemp");
-        }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        return dir.join("VideoTemp");
     }
     std::env::temp_dir()
 }
@@ -52,10 +50,10 @@ pub fn temp_root() -> PathBuf {
 /// 在暂存根目录下建一个自动清理的临时子目录；根目录不可写时回退系统 temp。
 pub fn new_temp_dir() -> Result<tempfile::TempDir> {
     let root = temp_root();
-    if std::fs::create_dir_all(&root).is_ok() {
-        if let Ok(d) = tempfile::Builder::new().prefix("avt_").tempdir_in(&root) {
-            return Ok(d);
-        }
+    if std::fs::create_dir_all(&root).is_ok()
+        && let Ok(d) = tempfile::Builder::new().prefix("avt_").tempdir_in(&root)
+    {
+        return Ok(d);
     }
     tempfile::tempdir().context("创建临时目录失败")
 }
@@ -121,13 +119,8 @@ mod tests {
         }
     }
 
-
-
     fn sandbox(tag: &str) -> PathBuf {
-        let base = std::env::temp_dir().join(format!(
-            "avt_clean_{tag}_{}",
-            std::process::id()
-        ));
+        let base = std::env::temp_dir().join(format!("avt_clean_{tag}_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         set_temp_root(Some(base.clone()));
