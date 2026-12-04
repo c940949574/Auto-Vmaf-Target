@@ -35,62 +35,8 @@ pub use util::*;
 
 pub(crate) use search::spread_probes_with_rule;
 
-use anyhow::{Context, Result, anyhow, bail};
-
-use serde::Deserialize;
-
-use std::collections::HashMap;
-
-use std::fs;
-
-use std::io::{BufRead, BufReader, Read};
-
-use std::path::{Path, PathBuf};
-
-use std::process::{Command, Output, Stdio};
-
-use std::sync::{Arc, Mutex};
-
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-
-use std::time::{Duration, Instant};
-
 pub use docs::{DOC_NAMES, EncoderDoc, encoder_doc};
 
-#[cfg(test)]
-mod cap_input_tests {
-    use super::parse_cap_input;
-
-    #[test]
-    fn parses_absolute_kbps() {
-        assert_eq!(parse_cap_input("8000", Some(10000)), Some(8000));
-        assert_eq!(parse_cap_input(" 3000 ", None), Some(3000));
-    }
-
-    #[test]
-    fn parses_percent_and_ratio() {
-        // 50% = 原片 10000 的 50%
-        assert_eq!(parse_cap_input("50%", Some(10000)), Some(5000));
-        assert_eq!(parse_cap_input("0.5", Some(10000)), Some(5000));
-        assert_eq!(parse_cap_input("75%", Some(8000)), Some(6000));
-    }
-
-    #[test]
-    fn percent_without_source_falls_back() {
-        assert_eq!(parse_cap_input("50%", None), None);
-        assert_eq!(parse_cap_input("0.5", None), None);
-    }
-
-    #[test]
-    fn auto_and_invalid() {
-        assert_eq!(parse_cap_input("0", Some(10000)), None);
-        assert_eq!(parse_cap_input("auto", None), None);
-        assert_eq!(parse_cap_input("自动", None), None);
-        assert_eq!(parse_cap_input("", None), None);
-        assert_eq!(parse_cap_input("abc", Some(10000)), None);
-        assert_eq!(parse_cap_input("-5", Some(10000)), None);
-    }
-}
 
 #[cfg(test)]
 mod tests {

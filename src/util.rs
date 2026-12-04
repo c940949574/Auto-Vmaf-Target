@@ -179,3 +179,38 @@ pub fn bitrate_source_note(meta: &Meta, cap_override: Option<u32>) -> String {
         (None, Some(cap)) => format!("未能探测原片码率，手动上限 {cap} kbps"),
     }
 }
+
+#[cfg(test)]
+mod cap_input_tests {
+    use super::parse_cap_input;
+
+    #[test]
+    fn parses_absolute_kbps() {
+        assert_eq!(parse_cap_input("8000", Some(10000)), Some(8000));
+        assert_eq!(parse_cap_input(" 3000 ", None), Some(3000));
+    }
+
+    #[test]
+    fn parses_percent_and_ratio() {
+        // 50% = 原片 10000 的 50%
+        assert_eq!(parse_cap_input("50%", Some(10000)), Some(5000));
+        assert_eq!(parse_cap_input("0.5", Some(10000)), Some(5000));
+        assert_eq!(parse_cap_input("75%", Some(8000)), Some(6000));
+    }
+
+    #[test]
+    fn percent_without_source_falls_back() {
+        assert_eq!(parse_cap_input("50%", None), None);
+        assert_eq!(parse_cap_input("0.5", None), None);
+    }
+
+    #[test]
+    fn auto_and_invalid() {
+        assert_eq!(parse_cap_input("0", Some(10000)), None);
+        assert_eq!(parse_cap_input("auto", None), None);
+        assert_eq!(parse_cap_input("自动", None), None);
+        assert_eq!(parse_cap_input("", None), None);
+        assert_eq!(parse_cap_input("abc", Some(10000)), None);
+        assert_eq!(parse_cap_input("-5", Some(10000)), None);
+    }
+}
