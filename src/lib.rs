@@ -2127,12 +2127,14 @@ pub fn full_measure_only(
         0
     };
     let kbps = kbps.unwrap_or(actual_kbps);
+    let measure_sec = meta.duration.min(FULL_MEASURE_MAX_SECONDS);
     log(&format!(
-        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧）…",
+        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧，取前 {:.0}s）…",
         out.display(),
         out_bytes as f64 / 1_048_576.0,
         actual_kbps,
-        skip.max(1)
+        skip.max(1),
+        measure_sec
     ));
 
     let work = tempfile::tempdir().context("创建临时目录失败")?;
@@ -2190,12 +2192,17 @@ pub fn measure_quality(
         model,
         metrics,
         skip.max(1),
+        None,
     )
     .map(|(s, _)| s)
 }
 
+/// 全片测量最长只测 600 秒（10 分钟）：长片全量比较太慢，取开头 10 分钟足够代表整体质量。
+pub const FULL_MEASURE_MAX_SECONDS: f64 = 600.0;
+
 /// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
 #[allow(clippy::too_many_arguments)]
+
 pub fn measure_full(
     ffmpeg: &Path,
     src: &Path,
@@ -2217,6 +2224,7 @@ pub fn measure_full(
         model,
         metrics,
         skip.max(1),
+        Some(FULL_MEASURE_MAX_SECONDS),
     )
 }
 
@@ -2231,6 +2239,7 @@ fn measure_impl(
     model: &str,
     metrics: MetricSet,
     skip: u32,
+    max_seconds: Option<f64>,
 ) -> Result<(Score, usize)> {
     let log_name = format!("vmaf_{tag}.json");
     let x_name = format!("xpsnr_{tag}.log");
@@ -2291,10 +2300,17 @@ fn measure_impl(
     cmd.arg("-hide_banner")
         .arg("-nostdin")
         .arg("-loglevel")
-        .arg("error")
-        .arg("-i")
-        .arg(enc)
-        .arg("-i")
+        .arg("error");
+    // 全片测量只取开头 10 分钟：两个输入都限制，避免一边先读完导致帧对不齐。
+    if let Some(sec) = max_seconds {
+        cmd.arg("-t").arg(format!("{sec:.3}"));
+    }
+    cmd.arg("-i")
+        .arg(enc);
+    if let Some(sec) = max_seconds {
+        cmd.arg("-t").arg(format!("{sec:.3}"));
+    }
+    cmd.arg("-i")
         .arg(ref_clip)
         .arg("-filter_complex")
         .arg(&graph)
@@ -2349,14 +2365,34 @@ fn measure_impl(
 
 /// 编码产物的实际平均码率（kbps）：文件大小 ÷ 片段秒数。
 /// 片段时长用切片段时的时长，误差在 ±1 帧，足够看清编码器有没有偏离目标码率。
-fn clip_actual_kbps(path: &Path, seconds: f64) -> u32 {
+/// 用「文件大小 / 实际时长」算实际码率。
+/// 时长优先用 ffprobe 读编码文件真实值；探测失败回退到传入的名义时长。
+/// 不能只用 cfg.clip：片长不足时 effective_clip 会缩短片段，名义时长偏大 → 码率被低估。
+fn clip_actual_kbps(path: &Path, seconds: f64, ffprobe: Option<&Path>) -> u32 {
     if !(seconds > 0.0) {
         return 0;
     }
+    let actual_sec = ffprobe
+        .and_then(|p| probe_duration(p, path))
+        .filter(|d| *d > 0.0)
+        .unwrap_or(seconds);
     match fs::metadata(path) {
-        Ok(m) => ((m.len() as f64 * 8.0 / seconds) / 1000.0).round() as u32,
+        Ok(m) => ((m.len() as f64 * 8.0 / actual_sec) / 1000.0).round() as u32,
         Err(_) => 0,
     }
+}
+
+/// 只探测媒体时长的轻量封装（ffprobe -show_entries format=duration）。
+fn probe_duration(ffprobe: &Path, path: &Path) -> Option<f64> {
+    let out = crate::new_cmd(ffprobe)
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .arg(path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse::<f64>().ok().filter(|d| *d > 0.0)
 }
 
 fn evaluate(
@@ -2386,7 +2422,8 @@ fn evaluate(
         cfg.metrics,
         cfg.clip_skip,
     )?;
-    score.actual_kbps = clip_actual_kbps(&enc, cfg.clip);
+    let probe = resolve_ffprobe(&cfg.ffmpeg);
+    score.actual_kbps = clip_actual_kbps(&enc, cfg.clip, probe.as_deref());
     cache.insert(kbps, score);
     trials.push(score.to_trial(kbps));
     log(&format!("{kbps:>6} kbps -> {}", score.summary()));
@@ -2554,7 +2591,8 @@ fn eval_points(
                             cfg.metrics,
                             cfg.clip_skip,
                         )?;
-                        score.actual_kbps = clip_actual_kbps(&enc, cfg.clip);
+                        let probe = resolve_ffprobe(&cfg.ffmpeg);
+                        score.actual_kbps = clip_actual_kbps(&enc, cfg.clip, probe.as_deref());
                         let _ = fs::remove_file(&enc);
                         Ok((kbps, score))
                     })
@@ -2836,14 +2874,45 @@ fn search_one(
     Ok((best, cache[&best], trials))
 }
 
-/// 从码率阶梯里挑分散的探测点（低 / 中 / 高），用于拟合率失真曲线。
+/// 探测点选点规则（AVT_PROBE_RULE，默认 default）：
+/// - default : 低 / 中 / 高（索引均匀）
+/// - pct     : 目标码率上限的 10% / 30% / 75%
+fn probe_rule_name() -> String {
+    std::env::var("AVT_PROBE_RULE").unwrap_or_else(|_| "default".into())
+}
+
+/// 从码率阶梯里挑分散的探测点（默认低 / 中 / 高），用于拟合率失真曲线。
 /// 实测：3~4 个分散点预测 92.5 码率误差 0.1%~4.9%；集中低码率点误差达 17%~41%。
 fn spread_probes(rates: &[u32], count: usize) -> Vec<u32> {
+    spread_probes_with_rule(rates, count, &probe_rule_name())
+}
+
+fn spread_probes_with_rule(rates: &[u32], count: usize, rule: &str) -> Vec<u32> {
     if rates.len() <= count {
         return rates.to_vec();
     }
-    let mut out = Vec::new();
     let last = rates.len() - 1;
+    if count == 3 && rates.len() >= 3 {
+        let cap = rates[last];
+        let picked: Vec<u32> = match rule {
+            // 上限的 10% / 30% / 75%：不依赖固定阶梯档位，按目标量级等比取点
+            "pct" => [0.10_f64, 0.30, 0.75]
+                .iter()
+                .map(|f| snap_kbps((cap as f64 * f).round() as u32).min(cap))
+                .collect(),
+            _ => Vec::new(),
+        };
+        if !picked.is_empty() {
+            let mut out: Vec<u32> = Vec::new();
+            for r in picked {
+                if !out.contains(&r) {
+                    out.push(r);
+                }
+            }
+            return out;
+        }
+    }
+    let mut out = Vec::new();
     for i in 0..count {
         let idx = (i * last) / (count - 1).max(1);
         let r = rates[idx];
@@ -2893,9 +2962,16 @@ fn search_one_curve(
     let mut last_passing: Option<u32> = None;
 
     // ① 分散探 3 点（并行）
-    let probes = spread_probes(&rates, 3);
+    // AVT_PROBE_N 控制首轮并行探测点数（默认 3，可设 4 加密低段）。
+    let probe_n = std::env::var("AVT_PROBE_N")
+        .ok()
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(3)
+        .clamp(3, rates.len());
+    let probes = spread_probes(&rates, probe_n);
     log(&format!(
-        "   曲线法：先并行探测 {} kbps",
+        "   曲线法[选点={}]：先并行探测 {} kbps",
+        probe_rule_name(),
         probes.iter().map(|r| r.to_string()).collect::<Vec<_>>().join(" / ")
     ));
     let res = eval_points(cfg, meta, ref_clip, tag, work, &cache, &probes, parallel, log)?;
@@ -2956,7 +3032,36 @@ fn search_one_curve(
         None => return search_one(cfg, meta, ref_clip, tag, work, None, log),
     };
 
-    // ③ 复验：向下按网格步长探，找最小达标点。
+    // ③ 预测点未达标时的定位策略：
+    //    误差很小（≤0.15）→ 逐格向上微调（差一格就达标，二分反而慢）；
+    //    误差较大 → 跳过，直接走下面的区间二分。
+    //    实测：率失真平台区（如 850~975 VMAF 几乎不变）里逐格微调会把每格都探一遍，
+    //    比二分更慢；而二分能跨过平台区直达达标点。
+    if !cfg.target.passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold) {
+        let gap = cfg.threshold - cache[&best].vmaf;
+        if gap > 0.0 && gap <= 0.15 {
+            // probe 必须独立递增，不能从不变的 best 重算——否则永远探同一格。
+            let mut probe = best;
+            for _ in 0..4 {
+                let step = bitrate_step_kbps(probe);
+                let next = probe.saturating_add(step).min(cap);
+                if next <= probe {
+                    break;
+                }
+                probe = next;
+                if cache.contains_key(&probe) {
+                    continue;
+                }
+                let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log)?;
+                if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
+                    best = probe;
+                    break;
+                }
+            }
+        }
+    }
+
+    // ④ 复验：从当前达标点向下按网格步长探，找最小达标点。
     // 用 bitrate_step_kbps 而非 3%：3% 在 2750 时跨过 2700，会漏掉真正的临界点。
     loop {
         let step = bitrate_step_kbps(best);
@@ -2973,27 +3078,8 @@ fn search_one_curve(
         }
     }
     if !cfg.target.passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold) {
-        // 预测点差一点达标：先按网格步长向上微调最多 4 格。
-        // 差 0.07 VMAF 时只需 +1 格，比跳回大区间二分省得多。
-        for _ in 0..4 {
-            let step = bitrate_step_kbps(best);
-            let probe = best.saturating_add(step).min(cap);
-            if probe <= best || cache.contains_key(&probe) {
-                break;
-            }
-            let s = evaluate(cfg, meta, ref_clip, tag, work, &mut cache, &mut trials, probe, log)?;
-            if cfg.target.passes_with(&s, cfg.threshold, cfg.ssim_threshold) {
-                best = probe;
-                break;
-            }
-        }
-    }
-    if !cfg.target.passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold) {
-        // 微调后仍未达标：用 cache 里已有的达标/不达标点做区间二分，
-        // 不重探（search_one 不共享 cache，回退会重复已测点）。
-        log("   曲线法预测未达标，改用已测区间二分");
-        // hi 必须取「大于 lo 的最小达标点」：取全局最小达标点会导致
-        // 从很远的位置重新二分（1350 差 0.07 达标，却从 1000 重新爬）。
+        // 插值+微调+复验都没找到达标点：用 cache 里已有的达标/不达标点做区间二分兜底。
+        log("   曲线法未找到达标点，改用已测区间二分");
         let mut hi = cache
             .iter()
             .filter(|(k, s)| **k > best && cfg.target.passes_with(s, cfg.threshold, cfg.ssim_threshold))
@@ -3231,6 +3317,21 @@ mod tests {
     }
 
     #[test]
+    fn test_spread_probes_rules() {
+        let rates = [800, 1500, 3000, 6000, 12000];
+        // 默认：索引均匀 → 低 / 中 / 高
+        assert_eq!(
+            super::spread_probes_with_rule(&rates, 3, "default"),
+            vec![800, 3000, 12000]
+        );
+        // pct：上限的 10% / 30% / 75%（12000 → 1200 / 3600 / 9000）
+        assert_eq!(
+            super::spread_probes_with_rule(&rates, 3, "pct"),
+            vec![1200, 3600, 9000]
+        );
+    }
+
+    #[test]
     fn test_fit_rate_curve() {
         // 60fps 1080x1920 实测 12 点中的 4 个分散点（低/中/高/顶）
         let s = [(1764.7, 83.20), (4376.9, 89.36), (8622.4, 92.42), (15952.8, 94.29)];
@@ -3454,6 +3555,24 @@ mod tests {
         let nv = rate_control_args("av1_nvenc", 3000).join(" ");
         assert!(nv.contains("-maxrate 4500k"));
         assert!(nv.contains("-bufsize 6000k"));
+    }
+
+    #[test]
+    fn test_clip_actual_kbps() {
+        // 用一个已知长度的小文件：不传 ffprobe 时回退到名义时长
+        let dir = std::env::temp_dir().join("avt_actual_kbps_test");
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("t.bin");
+        fs::write(&p, vec![0u8; 1000]).unwrap();
+        // 1000 字节 / 1s = 8 kbps
+        assert_eq!(super::clip_actual_kbps(&p, 1.0, None), 8);
+        // 名义时长 2s → 4 kbps
+        assert_eq!(super::clip_actual_kbps(&p, 2.0, None), 4);
+        // ffprobe 探测失败时回退到名义时长
+        let bad = std::path::PathBuf::from("no_such_ffprobe.exe");
+        assert_eq!(super::clip_actual_kbps(&p, 1.0, Some(&bad)), 8);
+        let _ = fs::remove_file(&p);
+        let _ = fs::remove_dir(&dir);
     }
 
     #[test]

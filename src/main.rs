@@ -175,6 +175,11 @@ struct Args {
     /// 画面码率 kbps（video/both 用；不给则取原片码率的 75%）
     #[arg(long)]
     video_kbps: Option<u32>,
+
+    /// 整片压缩时把音轨重编码为 opus 的码率 kbps（如 75）。
+    /// 不给则音轨原样 copy（原行为）。
+    #[arg(long)]
+    full_audio_kbps: Option<u32>,
 }
 
 fn stamp() -> u64 {
@@ -684,8 +689,29 @@ fn main() -> Result<()> {
             .clone()
             .unwrap_or_else(|| autovmaftarget::default_full_output(&cfg.input, &cfg.codec, kbps));
         println!("\n===== 整片压缩 =====");
-        let report =
-            autovmaftarget::full_verify(&cfg, kbps, &out, args.full_skip, &|s| println!("{s}"))?;
+        let report = if let Some(a_kbps) = args.full_audio_kbps {
+            // 画面按搜索结果重编、音轨锁到指定 opus 码率（如 75k）
+            autovmaftarget::audio::process_video(
+                &cfg.ffmpeg,
+                &cfg.ffprobe,
+                &cfg,
+                kbps,
+                a_kbps,
+                autovmaftarget::audio::AudioTarget::Both,
+                &out,
+                &|s| println!("{s}"),
+                &|p| {
+                    if let Some(k) = p.kbps {
+                        println!("整片压缩 {:.0}% · {k} kbps", p.pct * 100.0);
+                    }
+                },
+            )?;
+            autovmaftarget::full_measure_only(&cfg, &out, Some(kbps), args.full_skip, &|s| {
+                println!("{s}")
+            })?
+        } else {
+            autovmaftarget::full_verify(&cfg, kbps, &out, args.full_skip, &|s| println!("{s}"))?
+        };
         println!("{}", report.summary());
         println!("文件: {}", report.output.display());
     }

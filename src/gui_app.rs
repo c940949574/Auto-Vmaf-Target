@@ -2376,6 +2376,15 @@ impl eframe::App for App {
                     ui.label("二分次数");
                     ui.add(egui::DragValue::new(&mut self.max_iter).range(1..=12));
                 });
+                // 搜索算法：可见可切。旧=逐步二分；新=率失真曲线拟合。
+                // 「最优压缩」按钮会置为曲线，这里始终显示当前实际生效的模式。
+                ui.horizontal(|ui| {
+                    ui.label("搜索算法");
+                    ui.radio_value(&mut self.use_curve, false, "二分（逐次逼近）")
+                        .on_hover_text("原算法：粗扫 + 多次二分，稳定通用");
+                    ui.radio_value(&mut self.use_curve, true, "曲线拟合（新）")
+                        .on_hover_text("新算法：分散探 3 点拟合率失真曲线，解析求目标码率；目标越高越省探测");
+                });
                 // 自定义 ffmpeg 编码参数：原样追加到编码命令的 tuning/rc 之后
                 ui.horizontal(|ui| {
                     ui.label("ffmpeg 参数");
@@ -2395,15 +2404,16 @@ impl eframe::App for App {
                             "实际拆出的参数个数（按空格拆分，引号内的空格不拆）",
                         );
                     }
-                    // 最优压缩：按编码器填入实测最优参数，并用率失真曲线法跑一次搜索。
+                    // 最优压缩：按编码器填入实测最优参数并开启曲线法，但不自动开跑。
+                    // 参数出现在输入框里，用户确认后再点「开始搜索」。
                     // 参数来自三段素材 36 组实测：AV1 的 tune uhq / rc-lookahead /
                     // temporal-aq / tf_level / spatial-aq 均有效；HEVC 的 bf 0 与
                     // tune uhq 冲突，spatial-aq 反而有害，故用另一套。
-                    let can_opt = !self.running && !self.detecting && self.video.is_some();
                     if ui
-                        .add_enabled(can_opt, egui::Button::new("最优压缩"))
+                        .button("最优压缩")
                         .on_hover_text(
-                            "按当前编码器填入实测最优参数，并用率失真曲线拟合法搜索一次。\
+                            "按当前编码器填入实测最优参数到上方输入框，并启用率失真曲线法；\
+                             不会自动开始。确认参数后请点「开始搜索」。\
                              AV1: tune uhq + rc-lookahead + temporal-aq + tf_level + spatial-aq；\
                              HEVC: rc-lookahead + tune uhq + temporal-aq（bf 0 与 uhq 冲突）。",
                         )
@@ -2419,9 +2429,9 @@ impl eframe::App for App {
                             self.ffmpeg_extra = p.to_string();
                             self.use_curve = true;
                             self.log
-                                .push(format!("最优压缩：填入 {codec} 最优参数，启用曲线拟合法"));
+                                .push(format!("最优压缩：已填入 {codec} 最优参数，启用曲线法（未开始）"));
                             self.log.push(format!("  {p}"));
-                            self.start();
+                            self.log.push("  确认后点「开始搜索」即可".into());
                         } else {
                             self.log.push(format!("最优压缩：编码器 {codec} 没有实测最优参数"));
                         }
