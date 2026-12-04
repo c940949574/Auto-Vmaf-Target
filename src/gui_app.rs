@@ -61,7 +61,7 @@ struct GuiPrefs {
     tune: String,
     /// 用户自定义 ffmpeg 编码参数（原始字符串，使用时再拆）
     ffmpeg_extra: String,
-    /// 用率失真曲线拟合法搜索（由「最优压缩」按钮开启）
+    /// 搜索算法：true = 率失真曲线逼近（默认）；false = 原二分
     use_curve: bool,
     clip_skip: u32,
     clip: f64,
@@ -214,7 +214,7 @@ impl Default for GuiPrefs {
             preset: String::new(),
             tune: "hq".into(),
             ffmpeg_extra: String::new(),
-            use_curve: false,
+            use_curve: true,
             clip_skip: 1,
             clip: 15.0,
             at_text: "00:05:15".into(),
@@ -400,7 +400,7 @@ pub struct App {
     tune: String,
     /// 自定义 ffmpeg 编码参数（原始字符串）
     ffmpeg_extra: String,
-    /// 用率失真曲线拟合法搜索（由「最优压缩」按钮开启）
+    /// 搜索算法：true = 率失真曲线逼近（默认）；false = 原二分
     use_curve: bool,
     max_iter: usize,
     parallel: usize,
@@ -783,7 +783,7 @@ impl App {
             preset: prefs.preset.clone(),
             tune: prefs.tune.clone(),
             ffmpeg_extra: prefs.ffmpeg_extra.clone(),
-            use_curve: false,
+            use_curve: prefs.use_curve,
             max_iter: prefs.max_iter,
             parallel: prefs.parallel,
             m_xpsnr: prefs.m_xpsnr,
@@ -870,7 +870,7 @@ impl App {
         self.preset = String::new();
         self.tune = p.tune;
         self.ffmpeg_extra = p.ffmpeg_extra;
-        self.use_curve = false; // 曲线法是一次性动作，不随偏好持久化
+        self.use_curve = p.use_curve; // 默认曲线逼近，随偏好持久化
         self.max_iter = p.max_iter;
         self.parallel = p.parallel;
         self.m_xpsnr = p.m_xpsnr;
@@ -1702,8 +1702,7 @@ impl App {
                     self.meta = Some(meta);
                     self.rows = rows;
                     self.running = false;
-                    // 「最优压缩」是一次性动作：跑完就复位，后续手动「开始搜索」回到默认二分
-                    self.use_curve = false;
+                    // 搜索算法保持用户当前选择（默认曲线逼近），跑完不复位
                     // 批处理：记录本文件结果，队列未空且没在自动压缩时推进下一个
                     if let Some(name) = self.video.as_ref().and_then(|p| p.file_name()) {
                         self.batch_rows
@@ -1818,7 +1817,6 @@ impl App {
                 Ev::Error(e) => {
                     self.log.push(format!("错误: {e}"));
                     self.running = false;
-                    self.use_curve = false;
                     self.detecting = false;
                     self.cleanup_partial();
                     // 批处理中单个文件失败不能阻断整个队列，继续下一个
@@ -2376,14 +2374,13 @@ impl eframe::App for App {
                     ui.label("二分次数");
                     ui.add(egui::DragValue::new(&mut self.max_iter).range(1..=12));
                 });
-                // 搜索算法：可见可切。旧=逐步二分；新=率失真曲线拟合。
-                // 「最优压缩」按钮会置为曲线，这里始终显示当前实际生效的模式。
+                // 搜索算法：默认曲线逼近，可切回原二分。选择会随偏好持久化。
                 ui.horizontal(|ui| {
                     ui.label("搜索算法");
+                    ui.radio_value(&mut self.use_curve, true, "曲线逼近（默认）")
+                        .on_hover_text("默认算法：分散探 3 点拟合率失真曲线，解析求目标码率；目标越高越省探测");
                     ui.radio_value(&mut self.use_curve, false, "二分（逐次逼近）")
                         .on_hover_text("原算法：粗扫 + 多次二分，稳定通用");
-                    ui.radio_value(&mut self.use_curve, true, "曲线拟合（新）")
-                        .on_hover_text("新算法：分散探 3 点拟合率失真曲线，解析求目标码率；目标越高越省探测");
                 });
                 // 自定义 ffmpeg 编码参数：原样追加到编码命令的 tuning/rc 之后
                 ui.horizontal(|ui| {
@@ -2404,18 +2401,18 @@ impl eframe::App for App {
                             "实际拆出的参数个数（按空格拆分，引号内的空格不拆）",
                         );
                     }
-                    // 最优压缩：按编码器填入实测最优参数并开启曲线法，但不自动开跑。
-                    // 参数出现在输入框里，用户确认后再点「开始搜索」。
-                    // 参数来自三段素材 36 组实测：AV1 的 tune uhq / rc-lookahead /
-                    // temporal-aq / tf_level / spatial-aq 均有效；HEVC 的 bf 0 与
-                    // tune uhq 冲突，spatial-aq 反而有害，故用另一套。
+                    // 最优压缩：按编码器填入实测最优参数到输入框，并把 tune 框的 hq 改成 uhq。
+                    // tune 走界面已有的 tune 框（tuning_args 会生成 -tune），不在追加参数里
+                    // 重复写一条 -tune。只填参数、不自动开跑。
+                    // 参数来自三段素材 36 组实测：AV1 的 temporal-aq / tf_level /
+                    // spatial-aq 等有效；HEVC 的 bf 0 与 tune uhq 冲突，spatial-aq 有害。
                     if ui
                         .button("最优压缩")
                         .on_hover_text(
-                            "按当前编码器填入实测最优参数到上方输入框，并启用率失真曲线法；\
+                            "按当前编码器填入实测最优参数到上方输入框，并把 tune 框改为 uhq；\
                              不会自动开始。确认参数后请点「开始搜索」。\
-                             AV1: tune uhq + rc-lookahead + temporal-aq + tf_level + spatial-aq；\
-                             HEVC: rc-lookahead + tune uhq + temporal-aq（bf 0 与 uhq 冲突）。",
+                             AV1: tune=uhq + rc-lookahead + temporal-aq + tf_level + spatial-aq；\
+                             HEVC: tune=uhq + rc-lookahead + temporal-aq（bf 0 与 uhq 冲突）。",
                         )
                         .clicked()
                     {
@@ -2427,10 +2424,12 @@ impl eframe::App for App {
                         let best = optimal_encode_params(&codec);
                         if let Some(p) = best {
                             self.ffmpeg_extra = p.to_string();
-                            self.use_curve = true;
+                            if codec.ends_with("nvenc") {
+                                self.tune = "uhq".into();
+                            }
                             self.log
-                                .push(format!("最优压缩：已填入 {codec} 最优参数，启用曲线法（未开始）"));
-                            self.log.push(format!("  {p}"));
+                                .push(format!("最优压缩：已填入 {codec} 最优参数，tune=uhq（未开始）"));
+                            self.log.push(format!("  tune uhq + {p}"));
                             self.log.push("  确认后点「开始搜索」即可".into());
                         } else {
                             self.log.push(format!("最优压缩：编码器 {codec} 没有实测最优参数"));

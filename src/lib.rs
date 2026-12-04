@@ -1044,16 +1044,18 @@ pub fn default_preset(codec: &str) -> &'static str {
 /// 「最优压缩」按钮用：各编码器实测最优的 ffmpeg 追加参数。
 ///
 /// 来源：同一素材 12 个码率点的参数扫描（见工作日志 2026-12-03）。
-/// AV1：tune uhq / rc-lookahead / temporal-aq / tf_level / spatial-aq 均提升 VMAF。
-/// HEVC：tune uhq / rc-lookahead / temporal-aq 有效；bf 0 与 tune uhq 冲突，
+/// tune 走界面上的 tune 框（按钮会把 hq 改成 uhq），不在这里重复追加，
+/// 否则命令行会出现两条 `-tune`，可读性差且容易被覆盖。
+/// AV1：rc-lookahead / temporal-aq / tf_level / spatial-aq / aq-strength 均提升 VMAF。
+/// HEVC：rc-lookahead / temporal-aq 有效；bf 0 与 tune uhq 冲突，
 /// spatial-aq 和 tf_level 反而有害或报错，故用另一套。
 /// 返回 None 表示该编码器没有实测结论，不应套用。
 pub fn optimal_encode_params(codec: &str) -> Option<&'static str> {
     match codec {
         "av1_nvenc" => Some(
-            "-tune uhq -rc-lookahead 24 -temporal-aq 1 -tf_level 4 -spatial-aq 1 -aq-strength 1",
+            "-rc-lookahead 24 -temporal-aq 1 -tf_level 4 -spatial-aq 1 -aq-strength 1",
         ),
-        "hevc_nvenc" => Some("-rc-lookahead 24 -tune uhq -temporal-aq 1"),
+        "hevc_nvenc" => Some("-rc-lookahead 24 -temporal-aq 1"),
         _ => None,
     }
 }
@@ -3223,8 +3225,10 @@ where
         log("  切无损中间片段…");
         make_ref_clip(&cfg, *start, &ref_clip)?;
 
-        // cfg.use_curve 或 AVT_SEARCH_CURVE=1 启用曲线法（默认仍用原二分）
-        let one = if cfg.use_curve || std::env::var("AVT_SEARCH_CURVE").is_ok() {
+        // 默认走曲线拟合；GUI 单选按钮切到二分，或 CLI 设 AVT_SEARCH_BINARY=1 可回到原二分。
+        // AVT_SEARCH_CURVE=1 保留兼容（强制曲线）。
+        let binary = std::env::var("AVT_SEARCH_BINARY").is_ok();
+        let one = if !binary && (cfg.use_curve || std::env::var("AVT_SEARCH_CURVE").is_ok()) {
             search_one_curve(&cfg, &meta, &ref_clip, i as u32, work.path(), &log)
         } else {
             search_one(&cfg, &meta, &ref_clip, i as u32, work.path(), hint, &log)
@@ -3303,11 +3307,12 @@ mod tests {
     #[test]
     fn test_optimal_encode_params() {
         let av1 = optimal_encode_params("av1_nvenc").expect("AV1 应有最优参数");
-        assert!(av1.contains("-tune uhq"));
+        // tune 由界面 tune 框负责，追加参数里不应再出现 -tune
+        assert!(!av1.contains("-tune"));
         assert!(av1.contains("-temporal-aq"));
         assert!(av1.contains("-tf_level"));
         let hevc = optimal_encode_params("hevc_nvenc").expect("HEVC 应有最优参数");
-        assert!(hevc.contains("-tune uhq"));
+        assert!(!hevc.contains("-tune"));
         // HEVC 上 bf 0 与 tune uhq 冲突、spatial-aq 有害，都不应出现
         assert!(!hevc.contains("-bf"));
         assert!(!hevc.contains("spatial-aq"));
@@ -3495,7 +3500,7 @@ mod tests {
             clip_skip: 1,
             random: None,
             ffmpeg_extra: Vec::new(),
-            use_curve: false,
+            use_curve: true,
             cancel: None,
         }
     }

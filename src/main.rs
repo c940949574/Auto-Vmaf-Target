@@ -100,6 +100,10 @@ struct Args {
     #[arg(long, default_value_t = 7)]
     max_iter: usize,
 
+    /// 用原二分搜索代替默认的率失真曲线逼近
+    #[arg(long)]
+    binary: bool,
+
     /// 并行度（仅 CPU 软件编码器生效；0 = 自动，硬件编码固定串行）
     #[arg(long, default_value_t = 0)]
     parallel: usize,
@@ -396,7 +400,7 @@ fn main() -> Result<()> {
             clip_skip: args.clip_skip,
             random: None,
             ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),
-            use_curve: false,
+            use_curve: !args.binary,
             cancel: None,
         };
         let out = args.audio_out.clone().unwrap_or_else(|| {
@@ -539,7 +543,7 @@ fn main() -> Result<()> {
         random: (args.random_clips > 0)
             .then(|| autovmaftarget::RandomClips::new(args.random_clips, args.seed)),
         ffmpeg_extra: autovmaftarget::split_ffmpeg_args(&args.ffmpeg_extra),
-        use_curve: false,
+        use_curve: !args.binary,
         cancel: None,
     };
 
