@@ -1246,6 +1246,28 @@ fn which_in_path(name: &str) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
+/// 探测可执行文件能否真正运行：跑一次 `-version`，成功返回首行版本串。
+///
+/// 「文件存在但跑不起来」（缺 DLL、架构不匹配、无执行权限、被杀软拦下）
+/// 必须与「能跑但没有 libvmaf」区分开——旧实现里 `has_libvmaf` 用
+/// `unwrap_or(false)`，启动失败会被当成「没有 libvmaf」静默跳过，
+/// 最后误报成「找不到 ffmpeg」，用户根本不知道问题出在哪。
+pub fn probe_executable(path: &Path) -> Result<String> {
+    let out = crate::new_cmd(path)
+        .arg("-version")
+        .output()
+        .with_context(|| format!("无法启动 {}", path.display()))?;
+    if !out.status.success() {
+        bail!("{} 启动后返回非零退出码（{}）", path.display(), out.status);
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().next().unwrap_or_default().trim().to_string();
+    if line.is_empty() {
+        bail!("{} 启动成功但没有输出版本信息", path.display());
+    }
+    Ok(line)
+}
+
 pub fn has_libvmaf(ffmpeg: &Path) -> bool {
     crate::new_cmd(ffmpeg)
         .args(["-hide_banner", "-filters"])
@@ -1294,14 +1316,24 @@ pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     candidates.dedup();
     let mut fallback: Option<(PathBuf, PathBuf)> = None;
     let mut missing_probe: Option<PathBuf> = None;
+    // 存在但跑不起来的候选，连原因一起留着，最后的报错里列出来
+    let mut broken: Vec<(PathBuf, String)> = Vec::new();
     for exe in candidates {
         if !exe.is_file() {
+            continue;
+        }
+        if let Err(e) = probe_executable(&exe) {
+            broken.push((exe, format!("{e:#}")));
             continue;
         }
         let Some(probe) = resolve_ffprobe(&exe) else {
             missing_probe.get_or_insert(exe);
             continue;
         };
+        if let Err(e) = probe_executable(&probe) {
+            broken.push((probe, format!("{e:#}")));
+            continue;
+        }
         if has_libvmaf(&exe) {
             return Ok((exe, probe));
         }
@@ -1317,21 +1349,73 @@ pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
             exe.display()
         );
     }
-    fallback.ok_or_else(|| anyhow!("找不到 ffmpeg；用 --ffmpeg 显式指定路径"))
+    if let Some((ff, fp)) = fallback {
+        return Ok((ff, fp));
+    }
+    let mut msg = String::from("找不到可用的 ffmpeg。\n");
+    if let Some(p) = explicit {
+        msg.push_str(&format!("--ffmpeg 指定的 {} 无法使用。\n", p.display()));
+    } else {
+        msg.push_str("找过这些位置：\n");
+        for c in FFMPEG_CANDIDATES {
+            msg.push_str(&format!("  - {c}\n"));
+        }
+        msg.push_str("  - PATH\n");
+    }
+    if !broken.is_empty() {
+        msg.push_str("以下文件存在但无法运行：\n");
+        for (p, why) in &broken {
+            msg.push_str(&format!("  - {}: {why}\n", p.display()));
+        }
+    }
+    msg.push_str(
+        "请把含 ffmpeg 与 ffprobe 的目录加进 PATH，或用 --ffmpeg 指定 ffmpeg 的完整路径。",
+    );
+    bail!(msg)
+}
+
+/// 启动预检结果：只做检查、不失败，供 GUI/CLI 在真正开工前展示环境状态。
+#[derive(Debug, Clone, Default)]
+pub struct Preflight {
+    pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
+    pub ffmpeg_version: String,
+    pub ffprobe_version: String,
+    /// ffmpeg 是否带 libvmaf 滤镜；没有则只能跑 PSNR/SSIM。
+    pub libvmaf: bool,
+    /// 环境问题（找不到/跑不起来）；None = 一切就绪。
+    pub error: Option<String>,
+}
+
+impl Preflight {
+    pub fn ok(&self) -> bool {
+        self.error.is_none() && self.ffmpeg.is_some() && self.ffprobe.is_some()
+    }
+}
+
+/// 环境预检：定位 ffmpeg/ffprobe、确认两者都能真正运行、查 libvmaf。
+pub fn preflight(explicit: Option<&Path>) -> Preflight {
+    match find_ffmpeg(explicit) {
+        Ok((ff, fp)) => {
+            let libvmaf = has_libvmaf(&ff);
+            Preflight {
+                ffmpeg_version: version_line(&ff),
+                ffprobe_version: version_line(&fp),
+                ffmpeg: Some(ff),
+                ffprobe: Some(fp),
+                libvmaf,
+                error: None,
+            }
+        }
+        Err(e) => Preflight {
+            error: Some(format!("{e:#}")),
+            ..Default::default()
+        },
+    }
 }
 
 pub fn version_line(ffmpeg: &Path) -> String {
-    crate::new_cmd(ffmpeg)
-        .arg("-version")
-        .output()
-        .ok()
-        .and_then(|o| {
-            String::from_utf8_lossy(&o.stdout)
-                .lines()
-                .next()
-                .map(|s| s.to_string())
-        })
-        .unwrap_or_default()
+    probe_executable(ffmpeg).unwrap_or_default()
 }
 
 pub fn probe_video(ffprobe: &Path, src: &Path) -> Result<Meta> {
@@ -3417,6 +3501,65 @@ mod tests {
         assert!(p.is_dir());
         drop(d);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_probe_executable_missing_file() {
+        let p = std::env::temp_dir().join("avt_no_such_ffmpeg_9d3f.exe");
+        let _ = fs::remove_file(&p);
+        let e = probe_executable(&p).expect_err("不存在的路径必须报错");
+        let msg = format!("{e:#}");
+        assert!(msg.contains("无法启动"), "错误应说明启动失败: {msg}");
+        assert!(msg.contains("avt_no_such_ffmpeg_9d3f"), "错误应带路径: {msg}");
+    }
+
+    #[test]
+    fn test_probe_executable_not_runnable() {
+        // 存在但不是有效可执行文件：Windows 报不是有效 Win32 应用，Unix 报无执行权限
+        let dir = std::env::temp_dir().join(format!("avt_badexe_t{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(if cfg!(windows) { "fake.exe" } else { "fake" });
+        fs::write(&p, b"not an executable").unwrap();
+        assert!(
+            probe_executable(&p).is_err(),
+            "假 exe 必须被判为跑不起来，而不是当成没有 libvmaf"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_find_ffmpeg_explicit_missing() {
+        let p = std::env::temp_dir().join("avt_missing_ffmpeg_7c1a.exe");
+        let _ = fs::remove_file(&p);
+        let e = find_ffmpeg(Some(&p)).expect_err("不存在的 --ffmpeg 必须报错");
+        assert!(format!("{e:#}").contains("不存在"));
+    }
+
+    #[test]
+    fn test_find_ffmpeg_explicit_broken_reports_reason() {
+        // 关键回归：文件存在但跑不起来时，报错必须点明是「无法运行」，
+        // 旧实现会一路静默跳过、最后只说「找不到 ffmpeg」。
+        let dir = std::env::temp_dir().join(format!("avt_brokenff_t{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p = dir.join(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" });
+        fs::write(&p, b"not an executable").unwrap();
+        let e = find_ffmpeg(Some(&p)).expect_err("跑不起来的 ffmpeg 必须报错");
+        let msg = format!("{e:#}");
+        assert!(msg.contains("无法运行"), "应列出损坏候选: {msg}");
+        assert!(msg.contains(&*p.display().to_string()), "应带出路径: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_preflight_reports_error_without_panicking() {
+        let p = std::env::temp_dir().join("avt_preflight_missing_2b8e.exe");
+        let _ = fs::remove_file(&p);
+        let pf = preflight(Some(&p));
+        assert!(!pf.ok());
+        assert!(pf.ffmpeg.is_none() && pf.ffprobe.is_none());
+        assert!(pf.error.as_deref().unwrap_or_default().contains("不存在"));
     }
 
     #[test]

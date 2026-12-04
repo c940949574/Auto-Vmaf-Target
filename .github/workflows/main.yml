@@ -19,12 +19,21 @@ jobs:
         run: cargo test --release
       # winres 在当前构建图里不会把 .ico 写进 exe（详见 build.rs 注释），
       # 交付前用 rcedit 显式注入；下载失败只警告，不阻塞构建。
+      # 版本号取自 Cargo.toml（曾写死 0.1.0.0，Cargo.toml 升到 1.0.0 后
+      # exe 属性面板与 `--version` 对不上）。
       - name: Inject exe icon
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Continue'
           $rcedit = "$env:RUNNER_TEMP\rcedit-x64.exe"
           try {
+            $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+            if (-not $ver) { throw "无法从 cargo metadata 读到版本号" }
+            # Windows 文件版本要 4 段数字：1.0.0 -> 1.0.0.0；1.0.0-beta.1 也只取数字部分
+            $nums = @($ver -split '[^0-9]+' | Where-Object { $_ -ne '' })
+            while ($nums.Count -lt 4) { $nums += '0' }
+            $winver = ($nums[0..3] -join '.')
+            Write-Host "Cargo version = $ver ; Windows file version = $winver"
             Invoke-WebRequest -Uri 'https://github.com/electron/rcedit/releases/download/v2.0.0/rcedit-x64.exe' -OutFile $rcedit -TimeoutSec 60
             $ico = (Resolve-Path 'assets/AutoVmafTarget.ico').Path
             foreach ($name in @('AutoVmafTarget', 'AutoVmafTargetGui')) {
@@ -33,9 +42,13 @@ jobs:
                 --set-version-string ProductName AutoVmafTarget `
                 --set-version-string FileDescription 'AutoVmafTarget - find lowest bitrate for a target VMAF' `
                 --set-version-string OriginalFilename "$name.exe" `
+                --set-version-string ProductVersion $ver `
                 --set-version-string LegalCopyright MIT `
-                --set-file-version 0.1.0.0 --set-product-version 0.1.0.0
+                --set-file-version $winver --set-product-version $winver
               if ($LASTEXITCODE -ne 0) { Write-Warning "rcedit failed for $name.exe" }
+              $got = (Get-Item $exe).VersionInfo.FileVersion
+              Write-Host "$name.exe FileVersion = $got"
+              if ($got -ne $winver) { Write-Warning "$name.exe 版本号不符：期望 $winver，实得 $got" }
             }
           } catch {
             Write-Warning "icon injection skipped: $_"

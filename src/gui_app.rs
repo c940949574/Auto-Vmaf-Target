@@ -792,7 +792,8 @@ impl App {
                 });
             }
             Err(e) => {
-                let _ = tx2.send(Ev::Error(format!("找不到 ffmpeg: {e:#}")));
+                // find_ffmpeg 的报错已自带「找过哪些位置 / 哪些跑不起来及原因」
+                let _ = tx2.send(Ev::Error(format!("ffmpeg 环境检查未通过：\n{e:#}")));
             }
         });
 
