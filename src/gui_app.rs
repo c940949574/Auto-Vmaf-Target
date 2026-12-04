@@ -3062,7 +3062,7 @@ impl eframe::App for App {
                     self.log_scroll_bottom = true;
                 }
             });
-            let mut do_scroll = self.log_scroll_bottom;
+            let do_scroll = self.log_scroll_bottom;
             self.log_scroll_bottom = false;
             egui::ScrollArea::vertical()
                 .max_height(180.0)

@@ -33,7 +33,6 @@ pub use search::*;
 pub use sys::*;
 pub use util::*;
 
-pub(crate) use search::spread_probes_with_rule;
 
 pub use docs::{DOC_NAMES, EncoderDoc, encoder_doc};
 

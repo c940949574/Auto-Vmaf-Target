@@ -2,18 +2,11 @@
 //!
 //! 由 src/lib.rs 拆分而来；对外 API 通过 lib.rs 的 `pub use` 重导出。
 
-use anyhow::{Context, Result, anyhow, bail};
-use serde::Deserialize;
-use std::collections::HashMap;
-use std::fs;
-use std::io::{BufRead, BufReader, Read};
-use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
-use std::sync::{Arc, Mutex};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::time::{Duration, Instant};
+use anyhow::{Context, Result};
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Mutex;
 
-use crate::*;
 
 
 /// 自定义暂存根目录；None = 用默认位置。
