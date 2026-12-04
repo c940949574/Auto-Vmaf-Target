@@ -1,6 +1,6 @@
 [package]
 name = "AutoVmafTarget"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Find the minimum hardware-encoder bitrate that reaches a target VMAF on sampled clips"
 license = "MIT"

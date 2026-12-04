@@ -279,6 +279,11 @@ pub fn analyze_file(ffmpeg: &Path, input: &Path, seconds: f64) -> Result<AudioRe
 
 /// 默认输出名（同目录，不覆盖）
 pub fn default_output(input: &Path, kbps: u32) -> PathBuf {
+    default_output_in(input, kbps, None)
+}
+
+/// 默认输出名，可指定输出目录（None = 输入文件同目录）
+pub fn default_output_in(input: &Path, kbps: u32, out_dir: Option<&Path>) -> PathBuf {
     let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -287,7 +292,7 @@ pub fn default_output(input: &Path, kbps: u32) -> PathBuf {
         .extension()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "opus".into());
-    let base = input.parent().unwrap_or(Path::new("."));
+    let base = out_dir.unwrap_or_else(|| input.parent().unwrap_or(Path::new(".")));
     let mut out = base.join(format!("{stem}_OP{kbps}.{ext}.opus"));
     let mut n = 2;
     while out.exists() {
@@ -389,11 +394,23 @@ pub fn default_target_output(
     v_kbps: u32,
     a_kbps: u32,
 ) -> PathBuf {
+    default_target_output_in(input, target, codec, v_kbps, a_kbps, None)
+}
+
+/// 按压缩目标生成默认输出名，可指定输出目录（None = 输入文件同目录）
+pub fn default_target_output_in(
+    input: &Path,
+    target: AudioTarget,
+    codec: &str,
+    v_kbps: u32,
+    a_kbps: u32,
+    out_dir: Option<&Path>,
+) -> PathBuf {
     let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "video".into());
-    let base = input.parent().unwrap_or(Path::new("."));
+    let base = out_dir.unwrap_or_else(|| input.parent().unwrap_or(Path::new(".")));
     let tag = crate::codec_tag(codec);
     let core = match target {
         AudioTarget::Audio => format!("{stem}_OP{a_kbps}"),
@@ -411,11 +428,16 @@ pub fn default_target_output(
 
 /// 视频一体化默认输出名：<原名>_opus<码率>k.mkv（同目录，不覆盖）
 pub fn default_video_output(input: &Path, kbps: u32) -> PathBuf {
+    default_video_output_in(input, kbps, None)
+}
+
+/// 视频一体化默认输出名，可指定输出目录（None = 输入文件同目录）
+pub fn default_video_output_in(input: &Path, kbps: u32, out_dir: Option<&Path>) -> PathBuf {
     let stem = input
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "video".into());
-    let base = input.parent().unwrap_or(Path::new("."));
+    let base = out_dir.unwrap_or_else(|| input.parent().unwrap_or(Path::new(".")));
     let mut out = base.join(format!("{stem}_OP{kbps}.mkv"));
     let mut n = 2;
     while out.exists() {
@@ -634,6 +656,39 @@ mod tests {
         fs::write(&a, b"x").unwrap();
         let b = default_video_output(&input, 75);
         assert_eq!(b.file_name().unwrap(), "clip_OP75-2.mkv");
+    }
+
+    #[test]
+    fn output_dir_override_works_for_all_targets() {
+        let d = tempfile::TempDir::new().unwrap();
+        let src_dir = d.path().join("in");
+        let out_dir = d.path().join("out");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::create_dir_all(&out_dir).unwrap();
+        let input = src_dir.join("clip.mp4");
+
+        for (p, name) in [
+            (
+                default_target_output_in(
+                    &input, AudioTarget::Both, "h264_nvenc", 3000, 75, Some(&out_dir),
+                ),
+                "clip_264NVE-3000_OP75.mkv",
+            ),
+            (
+                default_video_output_in(&input, 75, Some(&out_dir)),
+                "clip_OP75.mkv",
+            ),
+            (
+                default_output_in(&input, 75, Some(&out_dir)),
+                "clip_OP75.mp4.opus",
+            ),
+        ] {
+            assert_eq!(p.parent().unwrap(), out_dir.as_path(), "输出应在指定目录: {}", p.display());
+            assert_eq!(p.file_name().unwrap(), name);
+        }
+        // None 仍回输入同目录
+        let same = default_target_output(&input, AudioTarget::Both, "h264_nvenc", 3000, 75);
+        assert_eq!(same.parent().unwrap(), src_dir.as_path());
     }
 
     #[test]

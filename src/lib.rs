@@ -3401,6 +3401,13 @@ mod tests {
 
     #[test]
     fn test_new_temp_dir_under_root() {
+        struct RootGuard;
+        impl Drop for RootGuard {
+            fn drop(&mut self) {
+                set_temp_root(None);
+            }
+        }
+        let _guard = RootGuard; // panic 时也恢复全局，不污染同进程其它测试
         let base = std::env::temp_dir().join(format!("avt_temp_root_t{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         set_temp_root(Some(base.clone()));
@@ -3409,7 +3416,6 @@ mod tests {
         assert!(p.starts_with(&base), "临时目录应在暂存根目录下: {}", p.display());
         assert!(p.is_dir());
         drop(d);
-        set_temp_root(None);
         let _ = fs::remove_dir_all(&base);
     }
 
@@ -3491,8 +3497,28 @@ mod tests {
 
     #[test]
     fn test_coarse_rates() {
-        assert_eq!(coarse_rates(1920, 1080)[0], 800);
-        assert_eq!(coarse_rates(3840, 2160)[0], 2000);
+        // 五档分辨率各取代表值：整条阶梯 + 档内递增 + 相邻档首值 > 上档首值
+        let cases = [
+            ((3840, 2160), vec![2000, 4000, 8000, 16000, 32000, 64000]),
+            ((2560, 1440), vec![1500, 3000, 6000, 12000, 24000, 48000]),
+            ((1920, 1080), vec![800, 1500, 3000, 6000, 12000, 24000]),
+            ((1280, 720), vec![500, 1000, 2000, 4000, 8000, 16000]),
+            ((640, 480), vec![300, 600, 1200, 2400, 4800, 9600]),
+        ];
+        let mut prev_first = u32::MAX;
+        for ((w, h), want) in cases {
+            let got = coarse_rates(w, h);
+            assert_eq!(got, want, "{w}x{h} 阶梯不符");
+            assert!(got.windows(2).all(|p| p[0] < p[1]), "{w}x{h} 阶梯非递增");
+            // cases 按分辨率从高到低排：档位首值应随之递减
+            assert!(got[0] < prev_first, "档位首值未随分辨率降低而递减");
+            prev_first = got[0];
+        }
+        // 面积刚好等于档阈值时归入更高档
+        assert_eq!(coarse_rates(1920, 1920)[0], 1500); // = 2560*1440
+        assert_eq!(coarse_rates(1919, 1920)[0], 800); // 差一点，仍在 1080p 档
+        assert_eq!(coarse_rates(1280, 720)[0], 500);
+        assert_eq!(coarse_rates(1280, 719)[0], 300); // 低于 720p 阈值
     }
 
     #[test]
@@ -3521,10 +3547,20 @@ mod tests {
 
     #[test]
     fn test_encoder_filter() {
-        assert!(is_hw_encoder("av1_nvenc"));
-        assert!(is_hw_encoder("hevc_qsv"));
-        assert!(!is_hw_encoder("libx264"));
-        assert!(!is_hw_encoder("libsvtav1"));
+        // 真正的硬件编码器：codec 前缀 + 后端后缀都要命中
+        for name in [
+            "av1_nvenc", "hevc_nvenc", "h264_qsv", "av1_amf", "h264_vaapi",
+            "hevc_mf", "av1_vulkan", "h264_d3d12va",
+        ] {
+            assert!(is_hw_encoder(name), "{name} 应识别为硬件");
+        }
+        // 软件编码器、后端名不全、前缀不对的都不能算硬件
+        for name in [
+            "libx264", "libsvtav1", "libaom-av1", "libvpx-vp9",
+            "av1_nvenc_extra", "notav1_nvenc", "nvenc", "av1_", "_nvenc", "",
+        ] {
+            assert!(!is_hw_encoder(name), "{name} 不应识别为硬件");
+        }
     }
 
     #[test]
@@ -3676,7 +3712,7 @@ mod tests {
     #[test]
     fn test_clip_actual_kbps() {
         // 用一个已知长度的小文件：不传 ffprobe 时回退到名义时长
-        let dir = std::env::temp_dir().join("avt_actual_kbps_test");
+        let dir = std::env::temp_dir().join(format!("avt_actual_kbps_t{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let p = dir.join("t.bin");
         fs::write(&p, vec![0u8; 1000]).unwrap();
@@ -4059,12 +4095,19 @@ mod tests {
 
     #[test]
     fn test_metric_set_describe() {
-        let all = MetricSet {
-            xpsnr: true,
-            psnr: true,
-            ssim: true,
-        };
-        assert_eq!(all.describe(), "VMAF+PSNR+SSIM+XPSNR");
+        // 穷举 8 种开关组合：描述串固定按 VMAF/PSNR/SSIM/XPSNR 顺序拼接
+        for mask in 0..8u8 {
+            let m = MetricSet {
+                psnr: mask & 1 != 0,
+                ssim: mask & 2 != 0,
+                xpsnr: mask & 4 != 0,
+            };
+            let mut want = String::from("VMAF");
+            if m.psnr { want.push_str("+PSNR"); }
+            if m.ssim { want.push_str("+SSIM"); }
+            if m.xpsnr { want.push_str("+XPSNR"); }
+            assert_eq!(m.describe(), want, "组合 {mask:03b}");
+        }
         assert_eq!(MetricSet::NONE.describe(), "VMAF");
         assert_eq!(MetricSet::default().describe(), "VMAF+PSNR+SSIM");
     }

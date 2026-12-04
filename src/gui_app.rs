@@ -1588,12 +1588,26 @@ impl App {
             };
             (v, Some(c))
         };
-        let out = if let Some(c) = &cfg {
-            crate::audio::default_target_output(&input, target, &c.codec, v_kbps, kbps)
-        } else if mux_back {
-            crate::audio::default_video_output(&input, kbps)
+        // 与「输出压缩后全片」勾选保持一致：选了目录就把音轨/画面成品也放进去
+        let out_dir = if self.full_keep {
+            if let Some(d) = &self.full_out_dir {
+                if !d.is_dir() {
+                    self.log.push(format!("输出目录不可用：{}", d.display()));
+                    return;
+                }
+            }
+            self.full_out_dir.as_deref()
         } else {
-            crate::audio::default_output(&input, kbps)
+            None
+        };
+        let out = if let Some(c) = &cfg {
+            crate::audio::default_target_output_in(
+                &input, target, &c.codec, v_kbps, kbps, out_dir,
+            )
+        } else if mux_back {
+            crate::audio::default_video_output_in(&input, kbps, out_dir)
+        } else {
+            crate::audio::default_output_in(&input, kbps, out_dir)
         };
         crate::reset_stop();
         self.stop_armed = false;
