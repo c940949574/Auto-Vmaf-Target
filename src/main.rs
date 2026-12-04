@@ -85,7 +85,7 @@ struct Args {
     tune: String,
 
     /// 追加给 ffmpeg 的自定义编码参数（如 -x264-params "keyint=30"；可覆盖默认编码参数）
-    #[arg(long, default_value = "")]
+    #[arg(long, default_value = "", allow_hyphen_values = true)]
     ffmpeg_extra: String,
 
     /// 码率搜索下限 kbps
@@ -758,4 +758,109 @@ fn main() -> Result<()> {
     }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod args_tests {
+    use super::*;
+
+    fn parse(argv: &[&str]) -> Args {
+        Args::parse_from(std::iter::once("avt").chain(argv.iter().copied()))
+    }
+
+    #[test]
+    fn test_defaults_match_documented_values() {
+        let a = parse(&[]);
+        assert_eq!(a.codec, "av1_nvenc");
+        assert_eq!(a.clip, 15.0);
+        assert_eq!(a.seed, 1);
+        assert_eq!(a.threshold, 90.0);
+        assert_eq!(a.ssim_threshold, 95.0);
+        assert_eq!(a.metric, "vmaf");
+        assert_eq!(a.clip_skip, 1);
+        assert_eq!(a.full_skip, 10);
+        assert_eq!(a.max_iter, 7);
+        assert_eq!(a.tune, "hq");
+        assert_eq!(a.preset, "");
+        assert_eq!(a.random_clips, 0);
+        // 全片测量默认：起点 0（从头）、时长 600 秒
+        assert_eq!(a.full_measure_start, 0.0);
+        assert_eq!(a.full_measure_sec, 600.0);
+        assert!(a.temp_dir.is_none());
+        assert!(!a.binary, "默认走曲线拟合，不是二分");
+        assert!(!a.full);
+        assert!(!a.audio);
+        assert!(a.at.is_empty(), "不给 --at 时为空，由上层取默认起点");
+        assert!(a.input.is_empty());
+    }
+
+    #[test]
+    fn test_input_accepts_short_and_repeatable() {
+        let a = parse(&["-i", "a.mp4", "--input", "b.mp4"]);
+        assert_eq!(a.input.len(), 2);
+        assert_eq!(a.input[1], PathBuf::from("b.mp4"));
+    }
+
+    #[test]
+    fn test_at_is_repeatable() {
+        let a = parse(&["--at", "00:01:00", "--at", "5:15"]);
+        assert_eq!(a.at, vec!["00:01:00".to_string(), "5:15".to_string()]);
+    }
+
+    #[test]
+    fn test_full_measure_options() {
+        let a = parse(&[
+            "--full-measure-start", "120.5",
+            "--full-measure-sec", "0",
+            "--full-skip", "5",
+        ]);
+        assert_eq!(a.full_measure_start, 120.5);
+        assert_eq!(a.full_measure_sec, 0.0, "0 = 测到片尾");
+        assert_eq!(a.full_skip, 5);
+    }
+
+    #[test]
+    fn test_temp_dir_and_ffmpeg_extra() {
+        let a = parse(&[
+            "--temp-dir", "D:/VideoTemp",
+            "--ffmpeg-extra", "-x264-params keyint=30:min-keyint=30",
+        ]);
+        assert_eq!(a.temp_dir, Some(PathBuf::from("D:/VideoTemp")));
+        assert_eq!(a.ffmpeg_extra, "-x264-params keyint=30:min-keyint=30");
+    }
+
+    #[test]
+    fn test_binary_flag_switches_search_mode() {
+        assert!(parse(&["--binary"]).binary);
+    }
+
+    #[test]
+    fn test_rejects_unknown_metric() {
+        let err = Args::try_parse_from(["avt", "--metric", "psnr"]);
+        assert!(err.is_err(), "--metric 只接受 vmaf / ssim / both");
+    }
+
+    #[test]
+    fn test_audio_mode_options() {
+        let a = parse(&[
+            "--audio", "--audio-target", "both", "--audio-kbps", "96",
+            "--full-audio-kbps", "75",
+        ]);
+        assert!(a.audio);
+        assert_eq!(a.audio_target, "both");
+        assert_eq!(a.audio_kbps, Some(96));
+        assert_eq!(a.full_audio_kbps, Some(75));
+    }
+
+    #[test]
+    fn test_input_dir_and_out_paths() {
+        let a = parse(&[
+            "--input-dir", "D:/clips",
+            "--out", "result.csv",
+            "--full-out", "D:/out.mkv",
+        ]);
+        assert_eq!(a.input_dir, Some(PathBuf::from("D:/clips")));
+        assert_eq!(a.out, Some(PathBuf::from("result.csv")));
+        assert_eq!(a.full_out, Some(PathBuf::from("D:/out.mkv")));
+    }
 }
