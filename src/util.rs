@@ -5,7 +5,7 @@
 use anyhow::{Result, anyhow};
 use std::io::BufRead;
 
-use crate::*;
+use crate::config::Meta;
 
 
 /// splitmix64：只用来生成采样起点，避免为一点随机数引入额外依赖。

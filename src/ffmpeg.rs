@@ -10,7 +10,10 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::*;
+use crate::config::Meta;
+use crate::control::{PidGuard, ensure_not_stopped, stop_requested};
+use crate::encoder::FFMPEG_CANDIDATES;
+use crate::util::parse_ratio;
 
 
 #[derive(Deserialize)]

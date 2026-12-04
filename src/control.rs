@@ -6,7 +6,8 @@ use anyhow::{Result, bail};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::*;
+use crate::config::{EncoderKind, SearchConfig};
+use crate::encoder::encoder_kind_of;
 
 
 pub(crate) fn is_cancelled(cfg: &SearchConfig) -> bool {

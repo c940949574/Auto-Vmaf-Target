@@ -4,7 +4,8 @@
 
 use anyhow::{Result, bail};
 
-use crate::*;
+use crate::config::{Meta, RandomClips, RatePlan, SamplingPlan, SearchConfig};
+use crate::util::{auto_cap_kbps, coarse_rates, fmt_time, parse_time, snap_kbps, splitmix64};
 
 
 /// 片段长度超过片长时改用全片采样，避免只取一半或越界。

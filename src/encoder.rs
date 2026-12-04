@@ -3,7 +3,7 @@
 //! 由 src/lib.rs 拆分而来；对外 API 通过 lib.rs 的 `pub use` 重导出。
 
 
-use crate::*;
+use crate::config::EncoderKind;
 
 
 pub const FFMPEG_CANDIDATES: &[&str] = &[

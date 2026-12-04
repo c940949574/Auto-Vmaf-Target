@@ -7,7 +7,16 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
-use crate::*;
+use crate::config::{CancelledError, Meta, RandomClips, Row, Score, SearchConfig, SearchOutcome, TargetMetric, Trial};
+use crate::control::{effective_parallel, is_cancelled};
+use crate::curve::fit_rate_curve;
+use crate::encoder::is_hw_encoder;
+use crate::ffmpeg::{probe_video, resolve_ffprobe};
+use crate::full::{clip_actual_kbps, measure_quality};
+use crate::plan::{bitrate_plan, effective_clip, sampling_plan};
+use crate::probe::{encode_clip, make_ref_clip};
+use crate::sys::new_temp_dir;
+use crate::util::{MIN_BITRATE_STEP_KBPS, bitrate_source_note, bitrate_step_kbps, fmt_time, probe_offset, resolve_seed, snap_kbps};
 
 
 fn evaluate(
