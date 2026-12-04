@@ -129,6 +129,37 @@ fn eval_points(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 二分下一探测点；`None` = 已收敛，不必再探。
+///
+/// - 区间宽度不超过当前量级的一格就停：高码率下 25 kbps 的细分没有意义
+/// - 中点可能因网格取整撞到 lo / hi 或已测点，此时顺延一格；顺延后出界也停
+pub fn bisect_next(lo: u32, hi: u32, tested: impl Fn(u32) -> bool) -> Option<u32> {
+    let step = bitrate_step_kbps(hi);
+    if hi <= lo || hi - lo <= step {
+        return None;
+    }
+    let mut mid = snap_kbps((lo + hi) / 2);
+    if mid <= lo || mid >= hi || tested(mid) {
+        mid = snap_kbps(mid + bitrate_step_kbps(mid));
+        if mid >= hi || tested(mid) {
+            return None;
+        }
+    }
+    Some(mid)
+}
+
+/// 收敛后向下复验的探测点：VMAF 对码率并非严格单调，达标点下方还要再验一次。
+pub fn verify_probe_down(best: u32, lo: u32, floor: u32) -> Option<u32> {
+    let probe = best.saturating_sub(probe_offset(best)).max(floor);
+    (probe > lo && probe < best).then_some(probe)
+}
+
+/// 收敛后向上复验的探测点：不达标点上方 offset 处，不超过当前最优。
+pub fn verify_probe_up(lo: u32, best: u32) -> Option<u32> {
+    let probe = lo.saturating_add(probe_offset(lo)).min(best);
+    (probe > lo && probe < best).then_some(probe)
+}
+
 fn search_one(
     cfg: &SearchConfig,
     meta: &Meta,
@@ -333,19 +364,10 @@ fn search_one(
         if is_cancelled(cfg) {
             return Err(CancelledError.into());
         }
-        // 按当前码率量级的网格收敛：高码率下 25 kbps 的细分没有意义。
-        let step = bitrate_step_kbps(hi);
-        if hi <= lo || hi - lo <= step {
+        // 选点与停条件见 bisect_next：按当前量级网格收敛，撞已测点顺延一格
+        let Some(mid) = bisect_next(lo, hi, |k| cache.contains_key(&k)) else {
             break;
-        }
-        let mut mid = snap_kbps((lo + hi) / 2);
-        if mid <= lo || mid >= hi || cache.contains_key(&mid) {
-            // 撞到已测点（或边界）：跳到下一个网格点
-            mid = snap_kbps(mid + bitrate_step_kbps(mid));
-            if mid >= hi || cache.contains_key(&mid) {
-                break;
-            }
-        }
+        };
         let s = evaluate(
             cfg,
             meta,
@@ -373,10 +395,9 @@ fn search_one(
     // 供后面的向上探针使用。所以「复验不更新 hi」不构成逻辑缺陷。
     let mut best = hi;
     for _ in 0..2 {
-        let probe = best.saturating_sub(probe_offset(best)).max(floor);
-        if probe <= lo || probe >= best {
+        let Some(probe) = verify_probe_down(best, lo, floor) else {
             break;
-        }
+        };
         let s = evaluate(
             cfg,
             meta,
@@ -398,8 +419,7 @@ fn search_one(
             break;
         }
     }
-    let probe_up = lo.saturating_add(probe_offset(lo)).min(best);
-    if probe_up > lo && probe_up < best {
+    if let Some(probe_up) = verify_probe_up(lo, best) {
         let s = evaluate(
             cfg,
             meta,

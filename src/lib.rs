@@ -294,6 +294,48 @@ mod tests {
     }
 
     #[test]
+    fn test_bisect_next_rules() {
+        let none = |_: u32| false;
+
+        // 正常区间：取中点并按网格对齐
+        let mid = bisect_next(1000, 5000, none).expect("应继续探测");
+        assert_eq!(mid, 3000);
+        assert_eq!(mid % bitrate_step_kbps(mid), 0, "中点必须在网格上");
+
+        // 区间宽度不超过一格 → 收敛
+        assert_eq!(bisect_next(3000, 3050, none), None);
+        assert_eq!(bisect_next(3000, 3000, none), None);
+        assert_eq!(bisect_next(3000, 2000, none), None, "hi <= lo 必须停");
+
+        // 中点已被测过 → 顺延一格
+        let mid = bisect_next(1000, 5000, |k| k == 3000).expect("顺延后仍可探");
+        assert!(mid > 3000, "应跳到下一个网格点: {mid}");
+        assert_eq!(mid % bitrate_step_kbps(mid), 0);
+
+        // 顺延后顶到上界 → 停
+        assert_eq!(bisect_next(2950, 3000, |_| false), None);
+        // 中点与顺延点都被测过 → 停
+        assert_eq!(bisect_next(1000, 3100, |_| true), None);
+    }
+
+    #[test]
+    fn test_verify_probe_rules() {
+        // 向下：3% 偏移后仍要落在 (lo, best) 开区间内
+        let down = verify_probe_down(3000, 2000, 100).expect("应向下复验");
+        assert!(down < 3000 && down > 2000);
+        assert_eq!(down % bitrate_step_kbps(down), 0);
+        // lo 紧贴 best：没有复验空间
+        assert_eq!(verify_probe_down(3000, 2980, 100), None);
+        // floor 顶到 lo 时没有复验空间
+        assert_eq!(verify_probe_down(3000, 2990, 2990), None);
+
+        // 向上：不达标点上方 offset 处，不超过 best
+        let up = verify_probe_up(2000, 3000).expect("应向上复验");
+        assert!(up > 2000 && up < 3000);
+        assert_eq!(verify_probe_up(2990, 3000), None, "紧贴 best 时不必再探");
+    }
+
+    #[test]
     fn test_fit_rate_curve() {
         // 60fps 1080x1920 实测 12 点中的 4 个分散点（低/中/高/顶）
         let s = [
