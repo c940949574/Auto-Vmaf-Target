@@ -44,6 +44,30 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
+    fn test_measure_window() {
+        // 长片 + 600 秒上限
+        assert_eq!(measure_window(3600.0, 0.0, 600.0), (0.0, 600.0));
+        // 短片：上限不起作用
+        assert_eq!(measure_window(120.0, 0.0, 600.0), (0.0, 120.0));
+        // 起点 600、时长 600、片长 1200 → 正好到底
+        assert_eq!(measure_window(1200.0, 600.0, 600.0), (600.0, 600.0));
+        // 起点 600、时长 600、片长 700 → 只剩 100
+        assert_eq!(measure_window(700.0, 600.0, 600.0), (600.0, 100.0));
+        // 起点 600 + 时长 600 遇到 15 秒短片：起点越界必须退回从头，不能测空区间
+        assert_eq!(measure_window(15.0, 600.0, 600.0), (0.0, 15.0));
+        // limit = 0 表示测到片尾
+        assert_eq!(measure_window(900.0, 120.0, 0.0), (120.0, 780.0));
+        // 负起点、NaN、无穷都按安全值处理
+        assert_eq!(measure_window(900.0, -30.0, 600.0), (0.0, 600.0));
+        assert_eq!(measure_window(900.0, f64::NAN, 600.0), (0.0, 600.0));
+        assert_eq!(measure_window(900.0, f64::INFINITY, 600.0), (0.0, 600.0));
+        assert_eq!(measure_window(900.0, 0.0, f64::INFINITY), (0.0, 900.0));
+        // 无效片长
+        assert_eq!(measure_window(0.0, 10.0, 600.0), (0.0, 0.0));
+        assert_eq!(measure_window(f64::NAN, 0.0, 600.0), (0.0, 0.0));
+    }
+
+    #[test]
     fn test_clamp_measure_sec() {
         // 默认 600s：长片截到 600，短片取原长
         assert_eq!(clamp_measure_sec(3600.0, Some(600.0)), 600.0);

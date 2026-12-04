@@ -435,11 +435,9 @@ pub fn full_measure_only(
         0
     };
     let kbps = kbps.unwrap_or(actual_kbps);
-    let start = cfg.full_measure_start.unwrap_or(0.0).max(0.0);
     let limit = cfg.full_measure_sec.unwrap_or(FULL_MEASURE_MAX_SECONDS);
-    // 时长上限从 start 之后算：从第 N 秒开始最多再测 limit 秒，且不超过片尾
-    let avail = (meta.duration - start).max(0.0);
-    let measure_sec = clamp_measure_sec(avail, Some(limit));
+    let (start, measure_sec) =
+        measure_window(meta.duration, cfg.full_measure_start.unwrap_or(0.0), limit);
     log(&format!(
         "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧，从第 {:.0}s 起测 {:.0}s / 全长 {:.0}s）…",
         out.display(),
@@ -522,6 +520,32 @@ pub const FULL_MEASURE_MAX_SECONDS: f64 = 600.0;
 
 /// 按用户设置的时长上限算出实际测量秒数。
 /// `limit <= 0.0` 或 `None` 表示不限时长（取原长）；上限大于原长时也取原长。
+/// 全片测量窗口：给定片长、起点与时长上限，返回 `(实际起点, 实际测量秒数)`。
+///
+/// - 起点为负按 0；起点超出片长时退回从头——否则会测到一个空区间
+/// - `limit <= 0` 表示测到片尾
+/// - 结果不会越过片尾
+pub fn measure_window(duration: f64, start: f64, limit: f64) -> (f64, f64) {
+    if !duration.is_finite() || duration <= 0.0 {
+        return (0.0, 0.0);
+    }
+    let mut start = if start.is_finite() {
+        start.max(0.0)
+    } else {
+        0.0
+    };
+    if start >= duration {
+        start = 0.0;
+    }
+    let avail = duration - start;
+    let sec = if limit.is_finite() && limit > 0.0 {
+        limit.min(avail)
+    } else {
+        avail
+    };
+    (start, sec)
+}
+
 pub(crate) fn clamp_measure_sec(duration: f64, limit: Option<f64>) -> f64 {
     match limit {
         Some(s) if s > 0.0 => duration.min(s),
