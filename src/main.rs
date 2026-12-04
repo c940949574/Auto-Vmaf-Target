@@ -64,6 +64,14 @@ struct Args {
     #[arg(long, default_value_t = 95.0)]
     ssim_threshold: f64,
 
+    /// VMAF 下浮容差：实测低于目标多少仍算达标（默认 0.2）
+    #[arg(long, default_value_t = 0.2)]
+    vmaf_tol_down: f64,
+
+    /// VMAF 上浮容差：实测高于目标多少以内直接定案，不再逼近（默认 0.4）
+    #[arg(long, default_value_t = 0.4)]
+    vmaf_tol_up: f64,
+
     /// 二分判定指标：vmaf / ssim / both（both = 两个阈值都达标）
     #[arg(long, default_value = "vmaf", value_parser = ["vmaf", "ssim", "both"])]
     metric: String,
@@ -413,6 +421,8 @@ fn main() -> Result<()> {
             clip: args.clip,
             threshold: args.threshold,
             ssim_threshold: args.ssim_threshold,
+            vmaf_tol_down: args.vmaf_tol_down.clamp(0.0, 5.0),
+            vmaf_tol_up: args.vmaf_tol_up.clamp(0.0, 5.0),
             model: args.model.clone(),
             codec: args.codec.clone(),
             preset: args.preset.clone(),
@@ -573,6 +583,8 @@ fn main() -> Result<()> {
             clip: args.clip,
             threshold: args.threshold,
             ssim_threshold: args.ssim_threshold,
+            vmaf_tol_down: args.vmaf_tol_down.clamp(0.0, 5.0),
+            vmaf_tol_up: args.vmaf_tol_up.clamp(0.0, 5.0),
             model: args.model.clone(),
             codec: args.codec.clone(),
             preset: args.preset.clone(),

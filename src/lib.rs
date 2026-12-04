@@ -535,6 +535,8 @@ mod tests {
             clip: 15.0,
             threshold: 95.0,
             ssim_threshold: 95.0,
+            vmaf_tol_down: DEFAULT_VMAF_TOL_DOWN,
+            vmaf_tol_up: DEFAULT_VMAF_TOL_UP,
             model: "vmaf_v1.0.16_3d0h".into(),
             codec: "av1_nvenc".into(),
             preset: String::new(),
@@ -879,6 +881,48 @@ mod tests {
         assert!(p.to_string_lossy().ends_with("_AV1NVE-2000.mkv"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_tolerance_band() {
+        let sc = |v: f64| Score {
+            vmaf: v,
+            xpsnr: None,
+            psnr: None,
+            ssim: Some(0.97),
+            actual_kbps: 1000,
+        };
+        let (t, down, up) = (92.5, DEFAULT_VMAF_TOL_DOWN, DEFAULT_VMAF_TOL_UP);
+
+        // 低于下浮线：真的不达标，要继续找
+        assert!(!TargetMetric::Vmaf.passes_with_tol(&sc(92.2), t, 95.0, down));
+        assert!(!TargetMetric::Vmaf.is_hit(&sc(92.2), t, 95.0, down, up));
+        // 下浮带内：达标，且命中即停
+        assert!(TargetMetric::Vmaf.passes_with_tol(&sc(92.3), t, 95.0, down));
+        assert!(TargetMetric::Vmaf.is_hit(&sc(92.3), t, 95.0, down, up));
+        assert!(TargetMetric::Vmaf.is_hit(&sc(92.4), t, 95.0, down, up));
+        // 上浮带内：命中即停，不再为「刚好 92.5」继续逼近
+        assert!(TargetMetric::Vmaf.is_hit(&sc(92.5), t, 95.0, down, up));
+        assert!(TargetMetric::Vmaf.is_hit(&sc(92.9), t, 95.0, down, up));
+        // 高于上浮线：仍然达标，但继续向下逼近
+        assert!(TargetMetric::Vmaf.passes_with_tol(&sc(92.95), t, 95.0, down));
+        assert!(!TargetMetric::Vmaf.is_hit(&sc(92.95), t, 95.0, down, up));
+
+        // 容差为 0 时退化为硬阈值
+        assert!(!TargetMetric::Vmaf.is_hit(&sc(92.4), t, 95.0, 0.0, 0.0));
+        assert!(TargetMetric::Vmaf.is_hit(&sc(92.5), t, 95.0, 0.0, 0.0));
+
+        // Both 模式：VMAF 在带内但 SSIM 不达标 → 不算命中
+        let low_ssim = Score {
+            ssim: Some(0.90),
+            ..sc(92.5)
+        };
+        assert!(!TargetMetric::Both.is_hit(&low_ssim, t, 95.0, down, up));
+        assert!(TargetMetric::Both.is_hit(&sc(92.5), t, 95.0, down, up));
+
+        // SSIM 模式不受 VMAF 容差影响
+        assert!(TargetMetric::Ssim.is_hit(&low_ssim, t, 85.0, down, up));
+        assert!(!TargetMetric::Ssim.is_hit(&low_ssim, t, 95.0, down, up));
     }
 
     #[test]

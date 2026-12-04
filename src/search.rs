@@ -129,6 +129,26 @@ fn eval_points(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// 命中带判定：实测落在 `[threshold - tol_down, threshold + tol_up]` 内即可定案。
+fn is_hit(cfg: &SearchConfig, s: &Score) -> bool {
+    cfg.target.is_hit(
+        s,
+        cfg.threshold,
+        cfg.ssim_threshold,
+        cfg.vmaf_tol_down,
+        cfg.vmaf_tol_up,
+    )
+}
+
+/// 缓存里码率最低的命中点：粗扫 / hint 段结束后一次性收尾，避免继续逼近。
+fn lowest_hit(cfg: &SearchConfig, cache: &HashMap<u32, Score>) -> Option<(u32, Score)> {
+    cache
+        .iter()
+        .filter(|(_, s)| is_hit(cfg, s))
+        .min_by_key(|(k, _)| **k)
+        .map(|(k, s)| (*k, *s))
+}
+
 /// 二分下一探测点；`None` = 已收敛，不必再探。
 ///
 /// - 区间宽度不超过当前量级的一格就停：高码率下 25 kbps 的细分没有意义
@@ -200,7 +220,7 @@ fn search_one(
         )?;
         if cfg
             .target
-            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
         {
             hi = Some(h);
             let below: Vec<u32> = rates.iter().copied().filter(|&r| r < h).collect();
@@ -216,10 +236,12 @@ fn search_one(
                     *r,
                     log,
                 )?;
-                if cfg
-                    .target
-                    .passes_with(&sr, cfg.threshold, cfg.ssim_threshold)
-                {
+                if cfg.target.passes_with_tol(
+                    &sr,
+                    cfg.threshold,
+                    cfg.ssim_threshold,
+                    cfg.vmaf_tol_down,
+                ) {
                     hi = Some(*r);
                 } else {
                     lo = Some(*r);
@@ -240,10 +262,12 @@ fn search_one(
                     r,
                     log,
                 )?;
-                if cfg
-                    .target
-                    .passes_with(&sr, cfg.threshold, cfg.ssim_threshold)
-                {
+                if cfg.target.passes_with_tol(
+                    &sr,
+                    cfg.threshold,
+                    cfg.ssim_threshold,
+                    cfg.vmaf_tol_down,
+                ) {
                     hi = Some(r);
                     break;
                 }
@@ -258,9 +282,12 @@ fn search_one(
                 cache.insert(k, s);
                 trials.push(s.to_trial(k));
                 if hi.is_none()
-                    && cfg
-                        .target
-                        .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+                    && cfg.target.passes_with_tol(
+                        &s,
+                        cfg.threshold,
+                        cfg.ssim_threshold,
+                        cfg.vmaf_tol_down,
+                    )
                 {
                     hi = Some(k);
                 }
@@ -269,6 +296,15 @@ fn search_one(
                 break;
             }
         }
+    }
+
+    // 命中容差带：已有落在 [目标-下浮, 目标+上浮] 的点就直接定案，不再逼近
+    if let Some((k, s)) = lowest_hit(cfg, &cache) {
+        log(&format!(
+            "   命中容差带（{:.1} −{:.1}/+{:.1}）：{k} kbps 直接定案",
+            cfg.threshold, cfg.vmaf_tol_down, cfg.vmaf_tol_up
+        ));
+        return Ok((k, s, trials));
     }
 
     let mut hi = match hi {
@@ -298,7 +334,7 @@ fn search_one(
         )?;
         if !cfg
             .target
-            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
         {
             break;
         }
@@ -348,10 +384,12 @@ fn search_one(
                     guess,
                     log,
                 )?;
-                if cfg
-                    .target
-                    .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
-                {
+                if cfg.target.passes_with_tol(
+                    &s,
+                    cfg.threshold,
+                    cfg.ssim_threshold,
+                    cfg.vmaf_tol_down,
+                ) {
                     hi = guess;
                 } else {
                     lo = guess;
@@ -379,9 +417,16 @@ fn search_one(
             mid,
             log,
         )?;
+        if is_hit(cfg, &s) {
+            log(&format!(
+                "   命中容差带（VMAF {:.2}，目标 {:.1} −{:.1}/+{:.1}）：二分停止",
+                s.vmaf, cfg.threshold, cfg.vmaf_tol_down, cfg.vmaf_tol_up
+            ));
+            return Ok((mid, s, trials));
+        }
         if cfg
             .target
-            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
         {
             hi = mid;
         } else {
@@ -393,6 +438,11 @@ fn search_one(
     // 这里只用局部变量 best 做上界，不再回写 hi/lo 之外的区间状态：
     // 复验结束后 hi 不再被读，best 就是最终答案；lo 只在下降复验失败时收窄，
     // 供后面的向上探针使用。所以「复验不更新 hi」不构成逻辑缺陷。
+    // 已命中容差带就不再做上下复验（复验只为找边界，命中时边界已不重要）
+    if is_hit(cfg, &cache[&hi]) {
+        return Ok((hi, cache[&hi], trials));
+    }
+
     let mut best = hi;
     for _ in 0..2 {
         let Some(probe) = verify_probe_down(best, lo, floor) else {
@@ -411,7 +461,7 @@ fn search_one(
         )?;
         if cfg
             .target
-            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
         {
             best = probe;
         } else {
@@ -433,7 +483,7 @@ fn search_one(
         )?;
         if cfg
             .target
-            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
         {
             best = probe_up;
         }
@@ -552,12 +602,20 @@ fn search_one_curve(
     for (k, s) in res {
         if cfg
             .target
-            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
         {
             last_passing = Some(last_passing.map_or(k, |p| p.min(k)));
         }
         cache.insert(k, s);
         trials.push(s.to_trial(k));
+    }
+    // 首轮就落在容差带里：不必再拟合
+    if let Some((k, s)) = lowest_hit(cfg, &cache) {
+        log(&format!(
+            "   曲线法：首轮即命中容差带，{k} kbps 定案（VMAF {:.2}）",
+            s.vmaf
+        ));
+        return Ok((k, s, trials));
     }
 
     // ② 拟合 + 解析求目标码率；最多 3 轮（每轮验证一个点，偏差大就重新拟合）
@@ -609,10 +667,14 @@ fn search_one_curve(
         if s.vmaf >= cfg.threshold {
             last_passing = Some(guess);
         }
-        let err = (s.vmaf - cfg.threshold).abs();
         best = Some(guess);
-        if err <= 0.4 {
-            break;
+        if is_hit(cfg, &s) {
+            // 命中带就直接定案：再往下压只是在追测量波动
+            log(&format!(
+                "   命中容差带（VMAF {:.2}，目标 {:.1} −{:.1}/+{:.1}）：曲线法停止",
+                s.vmaf, cfg.threshold, cfg.vmaf_tol_down, cfg.vmaf_tol_up
+            ));
+            return Ok((guess, s, trials));
         }
         // 偏差大：这个点成为新的拟合样本，下一轮重拟合
     }
@@ -627,10 +689,12 @@ fn search_one_curve(
     //    误差较大 → 跳过，直接走下面的区间二分。
     //    实测：率失真平台区（如 850~975 VMAF 几乎不变）里逐格微调会把每格都探一遍，
     //    比二分更慢；而二分能跨过平台区直达达标点。
-    if !cfg
-        .target
-        .passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold)
-    {
+    if !cfg.target.passes_with_tol(
+        &cache[&best],
+        cfg.threshold,
+        cfg.ssim_threshold,
+        cfg.vmaf_tol_down,
+    ) {
         let gap = cfg.threshold - cache[&best].vmaf;
         if gap > 0.0 && gap <= 0.15 {
             // probe 必须独立递增，不能从不变的 best 重算——否则永远探同一格。
@@ -656,10 +720,12 @@ fn search_one_curve(
                     probe,
                     log,
                 )?;
-                if cfg
-                    .target
-                    .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
-                {
+                if cfg.target.passes_with_tol(
+                    &s,
+                    cfg.threshold,
+                    cfg.ssim_threshold,
+                    cfg.vmaf_tol_down,
+                ) {
                     best = probe;
                     break;
                 }
@@ -686,9 +752,16 @@ fn search_one_curve(
             probe,
             log,
         )?;
+        if is_hit(cfg, &s) {
+            log(&format!(
+                "   命中容差带（VMAF {:.2}，目标 {:.1} −{:.1}/+{:.1}）：复验停止",
+                s.vmaf, cfg.threshold, cfg.vmaf_tol_down, cfg.vmaf_tol_up
+            ));
+            return Ok((probe, s, trials));
+        }
         if cfg
             .target
-            .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+            .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
         {
             best = probe;
             last_passing = Some(probe);
@@ -696,16 +769,24 @@ fn search_one_curve(
             break;
         }
     }
-    if !cfg
-        .target
-        .passes_with(&cache[&best], cfg.threshold, cfg.ssim_threshold)
-    {
+    if !cfg.target.passes_with_tol(
+        &cache[&best],
+        cfg.threshold,
+        cfg.ssim_threshold,
+        cfg.vmaf_tol_down,
+    ) {
         // 插值+微调+复验都没找到达标点：用 cache 里已有的达标/不达标点做区间二分兜底。
         log("   曲线法未找到达标点，改用已测区间二分");
         let mut hi = cache
             .iter()
             .filter(|(k, s)| {
-                **k > best && cfg.target.passes_with(s, cfg.threshold, cfg.ssim_threshold)
+                **k > best
+                    && cfg.target.passes_with_tol(
+                        s,
+                        cfg.threshold,
+                        cfg.ssim_threshold,
+                        cfg.vmaf_tol_down,
+                    )
             })
             .map(|(k, _)| *k)
             .min()
@@ -736,7 +817,7 @@ fn search_one_curve(
             )?;
             if cfg
                 .target
-                .passes_with(&s, cfg.threshold, cfg.ssim_threshold)
+                .passes_with_tol(&s, cfg.threshold, cfg.ssim_threshold, cfg.vmaf_tol_down)
             {
                 last_passing = Some(mid);
                 hi = mid;
@@ -871,9 +952,12 @@ where
         match one {
             Ok((kbps, score, trials)) => {
                 hint = Some(kbps);
-                let pass = cfg
-                    .target
-                    .passes_with(&score, cfg.threshold, cfg.ssim_threshold);
+                let pass = cfg.target.passes_with_tol(
+                    &score,
+                    cfg.threshold,
+                    cfg.ssim_threshold,
+                    cfg.vmaf_tol_down,
+                );
                 log(&format!(
                     "  => {} {} kbps, {}",
                     if pass { "达标" } else { "未达标" },

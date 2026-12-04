@@ -7,6 +7,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+/// 默认 VMAF 下浮容差：实测比目标低 0.2 以内仍算达标。
+pub const DEFAULT_VMAF_TOL_DOWN: f64 = 0.2;
+/// 默认 VMAF 上浮容差：实测比目标高 0.4 以内直接定案，不再继续逼近。
+pub const DEFAULT_VMAF_TOL_UP: f64 = 0.4;
+
 #[derive(Clone, Debug)]
 pub struct Meta {
     pub duration: f64,
@@ -105,6 +110,46 @@ impl TargetMetric {
         }
     }
 
+    /// 带下浮容差的达标判定：VMAF 允许比目标低 `tol_down` 也算达标。
+    ///
+    /// 实测片段 VMAF 与全片 VMAF 有偏差、单次编码也有波动，卡死在 ±0.1 上
+    /// 会白跑好几轮探测，所以达标线整体下浮一档。SSIM 仍按硬阈值判定。
+    pub fn passes_with_tol(
+        self,
+        s: &Score,
+        vmaf_threshold: f64,
+        ssim_threshold: f64,
+        tol_down: f64,
+    ) -> bool {
+        let vmaf_ok = s.vmaf >= vmaf_threshold - tol_down.max(0.0);
+        match self {
+            Self::Vmaf => vmaf_ok,
+            Self::Ssim => s.ssim.is_some_and(|v| v * 100.0 >= ssim_threshold),
+            Self::Both => vmaf_ok && s.ssim.is_some_and(|v| v * 100.0 >= ssim_threshold),
+        }
+    }
+
+    /// 是否已落入命中带 `[threshold - tol_down, threshold + tol_up]`。
+    ///
+    /// 命中即可作为最终答案、停止继续逼近：高于目标 `tol_up` 以内说明码率已经够省，
+    /// 再往下压只是在追测量波动。SSIM / Both 模式仍要求 SSIM 达标。
+    pub fn is_hit(
+        self,
+        s: &Score,
+        vmaf_threshold: f64,
+        ssim_threshold: f64,
+        tol_down: f64,
+        tol_up: f64,
+    ) -> bool {
+        let in_band = s.vmaf >= vmaf_threshold - tol_down.max(0.0)
+            && s.vmaf <= vmaf_threshold + tol_up.max(0.0);
+        match self {
+            Self::Vmaf => in_band,
+            Self::Ssim => s.ssim.is_some_and(|v| v * 100.0 >= ssim_threshold),
+            Self::Both => in_band && s.ssim.is_some_and(|v| v * 100.0 >= ssim_threshold),
+        }
+    }
+
     /// UI 提示：阈值的含义
     pub fn threshold_hint(self) -> &'static str {
         match self {
@@ -144,6 +189,10 @@ pub struct SearchConfig {
     pub threshold: f64,
     /// SSIM 达标线，按 SSIM×100 计（默认 95 = 0.9500）
     pub ssim_threshold: f64,
+    /// VMAF 下浮容差：实测 ≥ threshold - tol_down 即视为达标（默认 0.2）
+    pub vmaf_tol_down: f64,
+    /// VMAF 上浮容差：实测 ≤ threshold + tol_up 时直接定案，不再逼近（默认 0.4）
+    pub vmaf_tol_up: f64,
     pub model: String,
     pub codec: String,
     pub preset: String,

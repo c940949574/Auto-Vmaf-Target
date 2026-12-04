@@ -56,6 +56,12 @@ struct GuiPrefs {
     model: String,
     threshold: f64,
     ssim_threshold: f64,
+    /// VMAF 下浮容差：实测低于目标多少仍算达标
+    #[serde(default = "default_vmaf_tol_down")]
+    vmaf_tol_down: f64,
+    /// VMAF 上浮容差：实测高于目标多少可直接定案
+    #[serde(default = "default_vmaf_tol_up")]
+    vmaf_tol_up: f64,
     target: String,
     preset: String,
     tune: String,
@@ -105,6 +111,12 @@ struct GuiPrefs {
     keep_partial: bool,
 }
 
+fn default_vmaf_tol_down() -> f64 {
+    crate::DEFAULT_VMAF_TOL_DOWN
+}
+fn default_vmaf_tol_up() -> f64 {
+    crate::DEFAULT_VMAF_TOL_UP
+}
 fn default_cap_fallback() -> bool {
     true
 }
@@ -281,6 +293,8 @@ impl Default for GuiPrefs {
             model: String::new(),
             threshold: 90.0,
             ssim_threshold: 95.0,
+            vmaf_tol_down: crate::DEFAULT_VMAF_TOL_DOWN,
+            vmaf_tol_up: crate::DEFAULT_VMAF_TOL_UP,
             target: "vmaf".into(),
             preset: String::new(),
             tune: "hq".into(),
@@ -336,6 +350,8 @@ impl GuiPrefs {
                 .unwrap_or_default(),
             threshold: app.threshold,
             ssim_threshold: app.ssim_threshold,
+            vmaf_tol_down: app.vmaf_tol_down,
+            vmaf_tol_up: app.vmaf_tol_up,
             target: target_key(app.target).into(),
             preset: app.preset.clone(),
             tune: app.tune.clone(),
@@ -393,6 +409,14 @@ impl GuiPrefs {
         }
         self.threshold = self.threshold.clamp(50.0, 100.0);
         self.ssim_threshold = self.ssim_threshold.clamp(50.0, 100.0);
+        if !self.vmaf_tol_down.is_finite() {
+            self.vmaf_tol_down = crate::DEFAULT_VMAF_TOL_DOWN;
+        }
+        if !self.vmaf_tol_up.is_finite() {
+            self.vmaf_tol_up = crate::DEFAULT_VMAF_TOL_UP;
+        }
+        self.vmaf_tol_down = self.vmaf_tol_down.clamp(0.0, 5.0);
+        self.vmaf_tol_up = self.vmaf_tol_up.clamp(0.0, 5.0);
         self.clip = self.clip.clamp(2.0, 60.0);
         self.clip_skip = self.clip_skip.clamp(1, 60);
         self.max_iter = self.max_iter.clamp(1, 30);
@@ -465,6 +489,10 @@ pub struct App {
     threshold: f64,
     /// SSIM 达标线，按 SSIM×100 计（默认 95 = 0.9500）
     ssim_threshold: f64,
+    /// VMAF 下浮容差：实测比目标低多少仍算达标
+    vmaf_tol_down: f64,
+    /// VMAF 上浮容差：实测比目标高多少以内直接定案
+    vmaf_tol_up: f64,
     /// 二分判定指标：VMAF / SSIM / 两者取低
     target: TargetMetric,
     /// 片段测量抽样：每 N 帧取 1 帧
@@ -876,6 +904,8 @@ impl App {
             model_idx: 0,
             threshold: prefs.threshold,
             ssim_threshold: prefs.ssim_threshold,
+            vmaf_tol_down: prefs.vmaf_tol_down,
+            vmaf_tol_up: prefs.vmaf_tol_up,
             target: parse_target_key(&prefs.target),
             clip_skip: prefs.clip_skip,
             clip: prefs.clip,
@@ -982,6 +1012,10 @@ impl App {
         let p = GuiPrefs::default();
         self.threshold = p.threshold;
         self.ssim_threshold = p.ssim_threshold;
+        self.vmaf_tol_down = p.vmaf_tol_down;
+        self.vmaf_tol_up = p.vmaf_tol_up;
+        self.vmaf_tol_down = p.vmaf_tol_down;
+        self.vmaf_tol_up = p.vmaf_tol_up;
         self.target = TargetMetric::Vmaf;
         self.clip_skip = p.clip_skip;
         self.clip = p.clip;
@@ -1252,6 +1286,8 @@ impl App {
             clip: self.clip,
             threshold: self.threshold,
             ssim_threshold: self.ssim_threshold,
+            vmaf_tol_down: self.vmaf_tol_down,
+            vmaf_tol_up: self.vmaf_tol_up,
             model: model.name,
             codec: enc.name,
             preset: self.preset.clone(),
@@ -1639,6 +1675,8 @@ impl App {
                 clip: self.clip,
                 threshold: self.threshold,
                 ssim_threshold: self.ssim_threshold,
+                vmaf_tol_down: self.vmaf_tol_down,
+                vmaf_tol_up: self.vmaf_tol_up,
                 model: self
                     .models
                     .get(self.model_idx)
@@ -2400,6 +2438,29 @@ impl eframe::App for App {
                         "SSIM：结构相似度，界面按 ×100 显示（0.9700 记作 97）。\
                          不建议低于 96；97–98 一般无感。\
                          它比 VMAF 更线性，短片段上更稳；默认 95 是保守值，追求无感建议 97–98。",
+                    );
+                }
+                if self.target.needs_vmaf() {
+                    ui.separator();
+                    ui.label("容差 −");
+                    ui.add(
+                        egui::DragValue::new(&mut self.vmaf_tol_down)
+                            .range(0.0..=5.0)
+                            .speed(0.05),
+                    )
+                    .on_hover_text(
+                        "下浮容差：实测 VMAF 比目标低这么多以内仍算达标。\
+                         片段 VMAF 与全片有偏差、单次编码也会波动，卡死在目标值上会白跑探测。",
+                    );
+                    ui.label("+");
+                    ui.add(
+                        egui::DragValue::new(&mut self.vmaf_tol_up)
+                            .range(0.0..=5.0)
+                            .speed(0.05),
+                    )
+                    .on_hover_text(
+                        "上浮容差：实测 VMAF 比目标高这么多以内就直接定案，不再继续逼近。\
+                         默认 0.4 表示 92.5 目标下 92.6–92.9 也视为命中。",
                     );
                 }
                 ui.label(
