@@ -68,18 +68,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clamp_measure_sec() {
-        // 默认 600s：长片截到 600，短片取原长
-        assert_eq!(clamp_measure_sec(3600.0, Some(600.0)), 600.0);
-        assert_eq!(clamp_measure_sec(120.0, Some(600.0)), 120.0);
-        // 0 和 None = 整片全测
-        assert_eq!(clamp_measure_sec(3600.0, Some(0.0)), 3600.0);
-        assert_eq!(clamp_measure_sec(3600.0, None), 3600.0);
-        // 自定义上限
-        assert_eq!(clamp_measure_sec(3600.0, Some(90.0)), 90.0);
-    }
-
-    #[test]
     fn test_new_temp_dir_under_root() {
         struct RootGuard;
         impl Drop for RootGuard {

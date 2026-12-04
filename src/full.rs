@@ -546,13 +546,6 @@ pub fn measure_window(duration: f64, start: f64, limit: f64) -> (f64, f64) {
     (start, sec)
 }
 
-pub(crate) fn clamp_measure_sec(duration: f64, limit: Option<f64>) -> f64 {
-    match limit {
-        Some(s) if s > 0.0 => duration.min(s),
-        _ => duration,
-    }
-}
-
 /// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
 /// `max_seconds = None` 表示整片全测；`start_seconds` 为起始时间（None/0 = 从头）。
 #[allow(clippy::too_many_arguments)]
