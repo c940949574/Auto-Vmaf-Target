@@ -489,7 +489,12 @@ pub struct App {
     /// 画面码率；0 = 自动取原片码率 75%
     audio_video_kbps: u32,
     audio_rec: Option<crate::audio::AudioRecommendation>,
+    /// 音轨/画面压缩进行中（占用 busy）
     audio_busy: bool,
+    /// 频谱测评进行中；与 audio_busy 分开，避免压缩时误显示「测评中」
+    audio_analyzing: bool,
+    /// 音轨压缩前自动测评已发起，测评完成后接着压缩（批处理/自动路径用）
+    audio_encode_pending: bool,
     // ---- 停止控制 ----
     /// 已点过一次停止（下一次点击 = 强停 kill）
     stop_armed: bool,
@@ -857,6 +862,8 @@ impl App {
             partial_out: None,
             audio_rec: None,
             audio_busy: false,
+            audio_analyzing: false,
+            audio_encode_pending: false,
             tx,
         }
     }
@@ -1050,6 +1057,9 @@ impl App {
     /// 载入队列的第一个文件；probe 失败时按纯音频处理。
     /// 返回 false 表示文件不存在（被删/移动），调用方应跳过它。
     fn load_first(&mut self, p: &Path) -> bool {
+        // 换文件：上一个文件的音轨测评结果/pending 不能再用于新文件
+        self.audio_rec = None;
+        self.audio_encode_pending = false;
         if !p.is_file() {
             self.log.push(format!(
                 "ERROR: 文件不存在，跳过：{}", p.display()
@@ -1417,7 +1427,7 @@ impl App {
         let ffmpeg = self.ffmpeg_path.clone();
         let seconds = self.audio_seconds.max(1.0);
         let tx = self.tx.clone();
-        self.audio_busy = true;
+        self.audio_analyzing = true;
         self.audio_rec = None;
         self.log.push(format!("分析音频：{}（取前 {seconds:.0}s）", input.display()));
         std::thread::spawn(move || {
@@ -1465,7 +1475,16 @@ impl App {
         } else if let Some(rec) = &self.audio_rec {
             rec.kbps
         } else {
-            self.log.push("请先测评音频，或勾选「跳过测评」/「手动指定码率」".into());
+            // 没勾跳过、没手动指定、也没测评结果：自动测评一次，完成后接着压缩。
+            // 批处理/自动压缩路径不该要求用户先手动点「测评并推荐」。
+            if self.audio_encode_pending {
+                return; // 测评已经在跑，等 Ev::AudioAnalyzed 回调接续
+            }
+            self.audio_encode_pending = true;
+            self.log.push(
+                "音轨码率未定：自动测评频谱，完成后按推荐码率压缩（取消请勾「跳过测评」）".into(),
+            );
+            self.start_audio_analyze();
             return;
         };
         let ffmpeg = self.ffmpeg_path.clone();
@@ -1704,9 +1723,15 @@ impl App {
                     ));
                 }
                 Ev::AudioAnalyzed { rec, summary } => {
-                    self.audio_busy = false;
+                    self.audio_analyzing = false;
                     self.audio_rec = Some(rec);
                     self.log.push(summary);
+                    // 自动测评是为音轨压缩发起的：测评完成，接着按推荐码率压缩
+                    if self.audio_encode_pending {
+                        self.audio_encode_pending = false;
+                        self.log.push("自动测评完成，按推荐码率继续音轨压缩".into());
+                        self.start_audio_encode();
+                    }
                 }
                 Ev::AudioEncoded(out) => {
                     self.audio_busy = false;
@@ -1872,6 +1897,11 @@ impl App {
                     self.log.push(format!("错误: {e}"));
                     self.running = false;
                     self.detecting = false;
+                    // 自动测评失败时清掉待压缩标志，避免卡住后续批处理
+                    if self.audio_encode_pending {
+                        self.audio_encode_pending = false;
+                        self.audio_analyzing = false;
+                    }
                     self.cleanup_partial();
                     // 批处理中单个文件失败不能阻断整个队列，继续下一个
                     if !self.queue.is_empty() {
@@ -2901,15 +2931,18 @@ impl eframe::App for App {
                     }
                     ui.horizontal_wrapped(|ui| {
                         let analyze = ui.add_enabled(
-                            !self.audio_busy && !self.skip_audio_eval && input.is_some(),
+                            !self.audio_analyzing
+                                && !self.audio_busy
+                                && !self.skip_audio_eval
+                                && input.is_some(),
                             egui::Button::new("测评并推荐"),
                         );
                         if analyze.clicked() {
                             self.start_audio_analyze();
                         }
-                        if self.audio_busy {
+                        if self.audio_analyzing {
                             ui.spinner();
-                            ui.label("处理中…");
+                            ui.label("测评中…");
                         }
                     });
                     ui.label(
