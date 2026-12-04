@@ -152,6 +152,10 @@ struct Args {
     #[arg(long, default_value_t = 600.0)]
     full_measure_sec: f64,
 
+    /// 暂存根目录（压缩中间成品/wav/测量工作目录）；默认 = 程序所在目录/VideoTemp
+    #[arg(long)]
+    temp_dir: Option<PathBuf>,
+
     /// 只打印采样计划，不执行
     #[arg(long)]
     dry_run: bool,
@@ -260,6 +264,9 @@ fn write_csv(path: &PathBuf, rows: &[Row]) -> Result<()> {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+
+    // 暂存目录在任何临时文件产生前设置；环境变量 AVT_TEMP_DIR 优先级更高
+    autovmaftarget::set_temp_root(args.temp_dir.clone());
 
     if let Some(name) = &args.doc {
         print_docs(name)?;

@@ -86,6 +86,9 @@ struct GuiPrefs {
     #[serde(default = "default_full_measure_sec")]
     full_measure_sec: f64,
     full_keep: bool,
+    /// 暂存根目录（压缩中间成品/wav/测量工作目录）；空 = exe 旁 VideoTemp
+    #[serde(default)]
+    temp_dir: String,
     auto_full: bool,
     /// 旧配置文件没有这个字段，缺省按「开」处理
     #[serde(default = "default_cap_fallback")]
@@ -241,6 +244,7 @@ impl Default for GuiPrefs {
             full_measure_start: 0.0,
             full_measure_sec: 600.0,
             full_keep: true,
+            temp_dir: String::new(),
             auto_full: false,
             cap_fallback: true,
             auto_measure: false,
@@ -295,6 +299,7 @@ impl GuiPrefs {
             full_measure_start: app.full_measure_start,
             full_measure_sec: app.full_measure_sec,
             full_keep: app.full_keep,
+            temp_dir: app.temp_dir.clone(),
             auto_full: app.auto_full,
             cap_fallback: app.cap_fallback,
             auto_measure: app.auto_measure,
@@ -441,6 +446,8 @@ pub struct App {
     full_out_dir: Option<PathBuf>,
     /// 勾选则把压缩成品留在输出目录，不勾则压到临时目录（测完随程序退出清理）
     full_keep: bool,
+    /// 暂存根目录（中间成品/wav/测量工作目录）；空 = exe 旁 VideoTemp
+    temp_dir: String,
     /// 搜索出达标码率后，自动用它压全片
     auto_full: bool,
     /// 没有达标片段时，是否按搜索上限压全片（默认开；关掉则跳过并继续队列）
@@ -460,6 +467,8 @@ pub struct App {
     full_report: Option<FullReport>,
     /// 压缩中的实时状态文本（码率/速度）
     encode_status: Option<String>,
+    /// 本轮压缩开始时刻，用于推算「已用（剩余）/ 预计总」时长；非压缩期为 None
+    encode_started: Option<std::time::Instant>,
     rx: Receiver<Ev>,
     tx: Sender<Ev>,
     /// 是否显示「编码器说明」窗口
@@ -754,6 +763,12 @@ impl App {
             .and_then(|s| serde_json::from_str::<GuiPrefs>(s).ok())
             .unwrap_or_default()
             .sanitized();
+        // 暂存目录在 App 构造前就要生效（检测/探测阶段也可能建临时目录）
+        crate::set_temp_root(if prefs.temp_dir.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(prefs.temp_dir.trim()))
+        });
         let pending_codec = (!prefs.codec.is_empty()).then(|| prefs.codec.clone());
         let pending_model = (!prefs.model.is_empty()).then(|| prefs.model.clone());
         let pending_preset = (!prefs.preset.is_empty()).then(|| prefs.preset.clone());
@@ -830,6 +845,7 @@ impl App {
             full_measure_sec: prefs.full_measure_sec,
             full_out_dir: prefs.full_out_dir.clone(),
             full_keep: prefs.full_keep,
+            temp_dir: prefs.temp_dir.clone(),
             auto_full: prefs.auto_full,
             cap_fallback: prefs.cap_fallback,
             auto_measure: prefs.auto_measure,
@@ -841,6 +857,7 @@ impl App {
             full_measuring: false,
             full_report: None,
             encode_status: None,
+            encode_started: None,
             rx,
             show_docs: false,
             log_scroll_bottom: false,
@@ -883,6 +900,15 @@ impl App {
         }
     }
 
+    /// 把当前 temp_dir 设置同步到全局暂存根目录；空 = 默认（exe 旁 VideoTemp）
+    fn apply_temp_root(&mut self) {
+        crate::set_temp_root(if self.temp_dir.trim().is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(self.temp_dir.trim()))
+        });
+    }
+
     fn restore_defaults(&mut self) {
         let p = GuiPrefs::default();
         self.threshold = p.threshold;
@@ -914,6 +940,8 @@ impl App {
         self.full_measure_start = p.full_measure_start;
         self.full_measure_sec = p.full_measure_sec;
         self.full_keep = p.full_keep;
+        self.temp_dir = p.temp_dir;
+        self.apply_temp_root();
         self.auto_full = p.auto_full;
         self.cap_fallback = p.cap_fallback;
         self.auto_measure = p.auto_measure;
@@ -1259,7 +1287,7 @@ impl App {
             default_full_output_in(&dir, &cfg.input, &cfg.codec, kbps)
         } else {
             // 不保留成品：压到临时目录，本次运行内可继续测量，退出时自动清理
-            let td = match tempfile::tempdir() {
+            let td = match crate::new_temp_dir() {
                 Ok(t) => t,
                 Err(e) => {
                     self.log.push(format!("创建临时目录失败: {e}"));
@@ -1282,6 +1310,8 @@ impl App {
         self.stop_armed = false;
         self.partial_out = Some(out.clone());
         self.full_encoding = true;
+        self.progress = 0.0;
+        self.encode_started = Some(std::time::Instant::now());
         self.full_report = None;
         self.full_out = None;
         self.log.push(format!(
@@ -1570,6 +1600,8 @@ impl App {
         self.partial_out = Some(out.clone());
         let tx = self.tx.clone();
         self.audio_busy = true;
+        self.progress = 0.0;
+        self.encode_started = Some(std::time::Instant::now());
         self.log.push(format!(
             "压缩（{}）：{} -> {}{}",
             target.label(),
@@ -1736,6 +1768,7 @@ impl App {
                 Ev::AudioEncoded(out) => {
                     self.audio_busy = false;
                     self.encode_status = None;
+                    self.encode_started = None;
                     let (v_actual, a_actual) = crate::probe_av_kbps(&self.ffprobe_path, &out);
                     let show = |v: Option<u32>| {
                         v.map(|k| format!("{k} kbps"))
@@ -1856,6 +1889,7 @@ impl App {
                 Ev::FullEncoded(out) => {
                     self.full_encoding = false;
                     self.encode_status = None;
+                    self.encode_started = None;
                     let (v_actual, a_actual) = crate::probe_av_kbps(&self.ffprobe_path, &out);
                     let show = |v: Option<u32>| {
                         v.map(|k| format!("{k} kbps"))
@@ -1886,6 +1920,7 @@ impl App {
                     self.full_encoding = false;
                     self.full_measuring = false;
                     self.encode_status = None;
+                    self.encode_started = None;
                     self.log.push(format!("全片处理失败: {e}"));
                     self.cleanup_partial();
                     if self.auto_full && !self.queue.is_empty() {
@@ -1897,6 +1932,7 @@ impl App {
                     self.log.push(format!("错误: {e}"));
                     self.running = false;
                     self.detecting = false;
+                    self.encode_started = None;
                     // 自动测评失败时清掉待压缩标志，避免卡住后续批处理
                     if self.audio_encode_pending {
                         self.audio_encode_pending = false;
@@ -2800,6 +2836,26 @@ impl eframe::App for App {
                     if let Some(s) = &self.encode_status {
                         ui.label(egui::RichText::new(s).small().weak());
                     }
+                    // 已用（剩余）/ 预计总时长：按已用时与当前进度线性外推
+                    if let Some(started) = self.encode_started {
+                        let elapsed = started.elapsed().as_secs_f64();
+                        let pct = self.progress as f64;
+                        let eta = if pct > 0.01 {
+                            let total = elapsed / pct;
+                            let remain = (total - elapsed).max(0.0);
+                            format!(
+                                "已用 {}（剩 {}）/ 预计 {}",
+                                crate::fmt_time(elapsed),
+                                crate::fmt_time(remain),
+                                crate::fmt_time(total)
+                            )
+                        } else {
+                            format!("已用 {}（估算中…）", crate::fmt_time(elapsed))
+                        };
+                        ui.label(egui::RichText::new(eta).small().weak())
+                            .on_hover_text("从压缩开始计时；剩余/预计按当前进度线性外推，仅供参考");
+                        ui.ctx().request_repaint();
+                    }
                 } else if self.full_measuring {
                     ui.spinner();
                     ui.label("测量中…");
@@ -2857,6 +2913,31 @@ impl eframe::App for App {
                             .weak(),
                     );
                 }
+            });
+            ui.horizontal(|ui| {
+                ui.label("暂存目录");
+                let changed = ui
+                    .text_edit_singleline(&mut self.temp_dir)
+                    .on_hover_text(
+                        "压缩中间成品、频谱取样 wav、测量工作目录都放这里（退出自动清理子目录）。\n\
+                         留空 = 程序所在目录下的 VideoTemp（避免占用 C 盘）；也可填 D:\\AVT-Temp 等绝对路径",
+                    )
+                    .changed();
+                #[cfg(not(target_os = "android"))]
+                if ui.button("选择…").clicked() {
+                    if let Some(d) = platform::pick_output_dir(None) {
+                        self.temp_dir = d.display().to_string();
+                    }
+                }
+                if changed {
+                    self.apply_temp_root();
+                }
+                ui.label(
+                    egui::RichText::new(format!("→ {}", crate::temp_root().display()))
+                        .small()
+                        .weak(),
+                )
+                .on_hover_text("当前实际生效的暂存根目录（环境变量 AVT_TEMP_DIR 优先级最高）");
             });
             if let Some(p) = &self.full_out {
                 ui.horizontal(|ui| {

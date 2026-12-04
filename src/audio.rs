@@ -247,7 +247,7 @@ pub fn recommend(f: &AudioFeatures) -> AudioRecommendation {
 
 /// 从音频文件抽取前 `seconds` 秒转成 48k 单声道临时 wav，再分析
 pub fn analyze_file(ffmpeg: &Path, input: &Path, seconds: f64) -> Result<AudioRecommendation> {
-    let td = tempfile::TempDir::new().context("创建临时目录失败")?;
+    let td = crate::new_temp_dir()?;
     let wav = td.path().join("sample.wav");
     let mut cmd = crate::new_cmd(ffmpeg);
     cmd.args([
@@ -497,7 +497,7 @@ pub fn encode_video_audio(
     if output.exists() {
         bail!("输出文件已存在，拒绝覆盖：{}", output.display());
     }
-    let td = tempfile::TempDir::new().context("创建临时目录失败")?;
+    let td = crate::new_temp_dir()?;
     let opus = td.path().join("audio.opus");
     // 静音版：这是封装用的临时音轨，不该打印成「输出」
     encode_opus_file(ffmpeg, video, kbps, &opus)?;
@@ -541,7 +541,7 @@ pub fn process_video(
         }
         AudioTarget::Video => crate::encode_full(cfg, v_kbps, out, log, progress),
         AudioTarget::Both => {
-            let td = tempfile::TempDir::new().context("创建临时目录失败")?;
+            let td = crate::new_temp_dir()?;
             let mid = td.path().join("video_only.mkv");
             log("步骤 1/2：重编画面（音轨暂时原样 copy）");
             crate::encode_full(cfg, v_kbps, &mid, log, progress)?;

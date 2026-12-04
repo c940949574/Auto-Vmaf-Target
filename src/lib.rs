@@ -9,6 +9,53 @@ use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
+/// 自定义暂存根目录；None = 用默认位置。
+static TEMP_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// 设置暂存根目录（GUI/CLI 共用）。传 None 恢复默认。
+pub fn set_temp_root(dir: Option<PathBuf>) {
+    if let Ok(mut g) = TEMP_ROOT.lock() {
+        *g = dir;
+    }
+}
+
+/// 当前暂存根目录：环境变量 AVT_TEMP_DIR > set_temp_root() 设置值 >
+/// <exe 所在目录>/VideoTemp > 系统 temp。
+pub fn temp_root() -> PathBuf {
+    if let Some(v) = std::env::var_os("AVT_TEMP_DIR") {
+        let p = PathBuf::from(v);
+        if !p.as_os_str().is_empty() {
+            return p;
+        }
+    }
+    if let Ok(g) = TEMP_ROOT.lock() {
+        if let Some(p) = g.as_ref() {
+            return p.clone();
+        }
+    }
+    #[cfg(target_os = "android")]
+    if let Some(p) = crate::gui_app::android_files_dir() {
+        return p.join("VideoTemp");
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            return dir.join("VideoTemp");
+        }
+    }
+    std::env::temp_dir()
+}
+
+/// 在暂存根目录下建一个自动清理的临时子目录；根目录不可写时回退系统 temp。
+pub fn new_temp_dir() -> Result<tempfile::TempDir> {
+    let root = temp_root();
+    if std::fs::create_dir_all(&root).is_ok() {
+        if let Ok(d) = tempfile::Builder::new().prefix("avt_").tempdir_in(&root) {
+            return Ok(d);
+        }
+    }
+    tempfile::tempdir().context("创建临时目录失败")
+}
+
 /// 统一创建子进程：Windows GUI 没有控制台，子进程默认会闪一个控制台窗口，
 /// 这里加 CREATE_NO_WINDOW 避免启动/探测/编码时狂弹窗口。
 pub(crate) fn new_cmd<S: AsRef<std::ffi::OsStr>>(program: S) -> Command {
@@ -2149,7 +2196,7 @@ pub fn full_measure_only(
         meta.duration
     ));
 
-    let work = tempfile::tempdir().context("创建临时目录失败")?;
+    let work = new_temp_dir()?;
     // 全片测量固定算 PSNR，其余跟随开关；XPSNR 整片代价较高，默认不开
     let metrics = MetricSet {
         xpsnr: false,
@@ -3238,7 +3285,7 @@ where
     let times = plan.times;
 
     let total = times.len();
-    let work = tempfile::tempdir().context("创建临时目录失败")?;
+    let work = new_temp_dir()?;
     let mut rows = Vec::new();
     // 上一段的达标码率作为下一段的搜索起点；各段只差一个起点，不共享判定结果
     let mut hint: Option<u32> = None;
@@ -3350,6 +3397,20 @@ mod tests {
         assert_eq!(clamp_measure_sec(3600.0, None), 3600.0);
         // 自定义上限
         assert_eq!(clamp_measure_sec(3600.0, Some(90.0)), 90.0);
+    }
+
+    #[test]
+    fn test_new_temp_dir_under_root() {
+        let base = std::env::temp_dir().join(format!("avt_temp_root_t{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        set_temp_root(Some(base.clone()));
+        let d = new_temp_dir().expect("应能在指定根目录下建临时目录");
+        let p = d.path().to_path_buf();
+        assert!(p.starts_with(&base), "临时目录应在暂存根目录下: {}", p.display());
+        assert!(p.is_dir());
+        drop(d);
+        set_temp_root(None);
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
