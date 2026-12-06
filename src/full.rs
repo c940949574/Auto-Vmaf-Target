@@ -438,12 +438,20 @@ pub fn full_measure_only(
     let limit = cfg.full_measure_sec.unwrap_or(FULL_MEASURE_MAX_SECONDS);
     let (start, measure_sec) =
         measure_window(meta.duration, cfg.full_measure_start.unwrap_or(0.0), limit);
+    // 抽样密度跟着窗口走：600s 配 10 帧取 1 = 60s 当量，窗口缩到 60s 就逐帧比
+    let skip = auto_skip(measure_sec, skip);
+    let effective = if measure_sec > 0.0 {
+        measure_sec / skip as f64
+    } else {
+        0.0
+    };
     log(&format!(
-        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧，从第 {:.0}s 起测 {:.0}s / 全长 {:.0}s）…",
+        "全片测量：{}（{:.1} MB，实际平均 {} kbps，每 {} 帧取 1 帧、有效样本≈{:.0}s，从第 {:.0}s 起测 {:.0}s / 全长 {:.0}s）…",
         out.display(),
         out_bytes as f64 / 1_048_576.0,
         actual_kbps,
-        skip.max(1),
+        skip,
+        effective,
         start,
         measure_sec,
         meta.duration
@@ -456,7 +464,11 @@ pub fn full_measure_only(
         psnr: true,
         ssim: cfg.metrics.ssim,
     };
-    let measure_limit = if limit > 0.0 { Some(limit) } else { None };
+    let measure_limit = if measure_sec > 0.0 {
+        Some(measure_sec)
+    } else {
+        None
+    };
     let measure_start = if start > 0.0 { Some(start) } else { None };
     let (score, frames) = measure_full(
         &cfg.ffmpeg,
@@ -522,28 +534,48 @@ pub const FULL_MEASURE_MAX_SECONDS: f64 = 600.0;
 /// `limit <= 0.0` 或 `None` 表示不限时长（取原长）；上限大于原长时也取原长。
 /// 全片测量窗口：给定片长、起点与时长上限，返回 `(实际起点, 实际测量秒数)`。
 ///
-/// - 起点为负按 0；起点超出片长时退回从头——否则会测到一个空区间
-/// - `limit <= 0` 表示测到片尾
+/// - 片长放不下「起点 + 时长」时（`L < S + T`），起点归零、测 `min(L, T)`：
+///   否则只剩个尾巴，样本不具代表性（900s 片配 600+600 → 0 起测 600，而不是 600 起测 300）
+/// - `limit <= 0` 表示测到片尾（起点越界时同样归零）
 /// - 结果不会越过片尾
 pub fn measure_window(duration: f64, start: f64, limit: f64) -> (f64, f64) {
     if !duration.is_finite() || duration <= 0.0 {
         return (0.0, 0.0);
     }
-    let mut start = if start.is_finite() {
+    let start = if start.is_finite() {
         start.max(0.0)
     } else {
         0.0
     };
-    if start >= duration {
-        start = 0.0;
-    }
-    let avail = duration - start;
-    let sec = if limit.is_finite() && limit > 0.0 {
-        limit.min(avail)
+    let limit = if limit.is_finite() {
+        limit.max(0.0)
     } else {
-        avail
+        0.0
     };
-    (start, sec)
+    if limit <= 0.0 {
+        let s = if start >= duration { 0.0 } else { start };
+        return (s, duration - s);
+    }
+    if duration < start + limit {
+        return (0.0, limit.min(duration));
+    }
+    (start, limit)
+}
+
+/// 按测量窗口反推抽样密度：窗口越短抽得越密，保证「有效样本」≈ 60 秒当量。
+///
+/// 600s 窗口配「每 10 帧取 1 帧」= 每 60s 出 1 个当量样本；窗口缩到 60s 就该逐帧比。
+/// `user_skip` 是用户填的上限：只在窗口足够长时才会真正用到它。
+pub fn auto_skip(measure_sec: f64, user_skip: u32) -> u32 {
+    let user = user_skip.max(1);
+    if !measure_sec.is_finite() || measure_sec <= 0.0 {
+        return user;
+    }
+    let want = (measure_sec / 60.0).round();
+    if !want.is_finite() || want < 1.0 {
+        return 1;
+    }
+    (want as u32).clamp(1, user)
 }
 
 /// 整片测量：`skip > 1` 时每 skip 帧只取 1 帧比较，返回 (得分, 实际比较帧数)。
@@ -761,4 +793,67 @@ fn probe_duration(ffprobe: &Path, path: &Path) -> Option<f64> {
         .parse::<f64>()
         .ok()
         .filter(|d| *d > 0.0)
+}
+
+#[cfg(test)]
+mod measure_window_tests {
+    use super::{auto_skip, measure_window};
+
+    /// 图上的四个例子：S=600 / T=600 / 用户 N=10，目标有效样本 60s 当量
+    #[test]
+    fn plan_matches_the_four_examples() {
+        // L=15s → 0 起测 15s，1 抽 1，有效 15s
+        assert_eq!(measure_window(15.0, 600.0, 600.0), (0.0, 15.0));
+        assert_eq!(auto_skip(15.0, 10), 1);
+        // L=90s → 0 起测 90s，2 抽 1，有效 45s
+        assert_eq!(measure_window(90.0, 600.0, 600.0), (0.0, 90.0));
+        assert_eq!(auto_skip(90.0, 10), 2);
+        // L=900s → 0 起测 600s（不是 600 起测 300），10 抽 1，有效 60s
+        assert_eq!(measure_window(900.0, 600.0, 600.0), (0.0, 600.0));
+        assert_eq!(auto_skip(600.0, 10), 10);
+        // L=1300s → 放得下，按设置 600 起测 600s
+        assert_eq!(measure_window(1300.0, 600.0, 600.0), (600.0, 600.0));
+        assert_eq!(auto_skip(600.0, 10), 10);
+    }
+
+    #[test]
+    fn zero_start_keeps_configured_window() {
+        // 起点 0 且片长够：从头测 600s
+        assert_eq!(measure_window(3600.0, 0.0, 600.0), (0.0, 600.0));
+        // 时长 0 = 测到片尾
+        assert_eq!(measure_window(3600.0, 0.0, 0.0), (0.0, 3600.0));
+        assert_eq!(measure_window(3600.0, 900.0, 0.0), (900.0, 2700.0));
+    }
+
+    #[test]
+    fn explicit_start_is_kept_when_it_fits() {
+        assert_eq!(measure_window(3600.0, 120.5, 600.0), (120.5, 600.0));
+        // 起点越界：测到片尾的那一路归零
+        assert_eq!(measure_window(900.0, 9999.0, 0.0), (0.0, 900.0));
+    }
+
+    #[test]
+    fn auto_skip_densifies_short_windows() {
+        // 60s 及以下逐帧
+        assert_eq!(auto_skip(30.0, 10), 1);
+        assert_eq!(auto_skip(60.0, 10), 1);
+        // round 是四舍五入：90→2、120→2、150→3
+        assert_eq!(auto_skip(90.0, 10), 2);
+        assert_eq!(auto_skip(120.0, 10), 2);
+        assert_eq!(auto_skip(150.0, 10), 3);
+        // 用户 N 是上限：窗口再长也不超过它
+        assert_eq!(auto_skip(1800.0, 10), 10);
+        assert_eq!(auto_skip(1800.0, 3), 3);
+        // 非法输入兜底
+        assert_eq!(auto_skip(0.0, 10), 10);
+        assert_eq!(auto_skip(f64::NAN, 10), 10);
+        assert_eq!(auto_skip(600.0, 0), 1);
+    }
+
+    #[test]
+    fn degenerate_durations_are_safe() {
+        assert_eq!(measure_window(0.0, 0.0, 600.0), (0.0, 0.0));
+        assert_eq!(measure_window(f64::NAN, 0.0, 600.0), (0.0, 0.0));
+        assert_eq!(measure_window(60.0, f64::NAN, 600.0), (0.0, 60.0));
+    }
 }

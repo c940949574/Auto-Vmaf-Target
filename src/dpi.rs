@@ -295,6 +295,31 @@ mod imp {
         resize_main_window(w, h)
     }
 
+    /// 兜底用：窗口尺寸保持用户拖出来的大小，只有「比工作区还大」或「跑到屏幕外」才动它。
+    ///
+    /// 返回 (原宽, 原高, 新宽, 新高)；没动过返回 None。
+    pub fn clamp_window_to_work_area() -> Option<[i32; 4]> {
+        let hwnd = main_window()?;
+        let mut cur = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut cur) } == 0 {
+            return None;
+        }
+        let (w, h) = (cur.right - cur.left, cur.bottom - cur.top);
+        let (work, cw, ch) = clamp_to_work_area(hwnd, w, h);
+        let Some(work) = work else {
+            return None; // 取不到工作区就当它没问题，别乱动
+        };
+        let outside = cur.left < work.left
+            || cur.top < work.top
+            || cur.right > work.right
+            || cur.bottom > work.bottom;
+        if cw == w && ch == h && !outside {
+            return None;
+        }
+        resize_main_window(cw, ch);
+        Some([w, h, cw, ch])
+    }
+
     /// 请求尺寸夹到窗口所在显示器的工作区内（留 4% 边），并保证不小于最小窗口。
     fn clamp_to_work_area(hwnd: *mut c_void, w: i32, h: i32) -> (Option<Rect>, i32, i32) {
         let Some(work) = monitor_work_rect(hwnd) else {
@@ -351,8 +376,8 @@ mod imp {
 
 #[cfg(windows)]
 pub use imp::{
-    DESIGN_SIZE, enable_awareness, initial_inner_size, list_monitors, resize_main_window,
-    resize_to_design, scale_of_monitor, scale_of_window, system_scale,
+    DESIGN_SIZE, clamp_window_to_work_area, enable_awareness, initial_inner_size, list_monitors,
+    resize_main_window, resize_to_design, scale_of_monitor, scale_of_window, system_scale,
 };
 
 #[cfg(not(windows))]
@@ -367,6 +392,11 @@ pub fn resize_main_window(_w: i32, _h: i32) -> bool {
 #[cfg(not(windows))]
 pub fn resize_to_design(_ppp: f32) -> bool {
     false
+}
+
+#[cfg(not(windows))]
+pub fn clamp_window_to_work_area() -> Option<[i32; 4]> {
+    None
 }
 
 #[cfg(not(windows))]

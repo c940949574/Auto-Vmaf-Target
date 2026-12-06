@@ -24,9 +24,22 @@ fn main() -> eframe::Result<()> {
             .with_resizable(true),
         ..Default::default()
     };
+    // 命令行参数里的文件直接进批处理队列（也支持把文件拖到 exe 图标上）
+    let args: Vec<std::path::PathBuf> = std::env::args_os()
+        .skip(1)
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .collect();
+
     eframe::run_native(
         "AutoVmafTarget",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Box::new(move |cc| {
+            let mut app = App::new(cc);
+            if !args.is_empty() {
+                app.queue_from_args(args);
+            }
+            Ok(Box::new(app))
+        }),
     )
 }

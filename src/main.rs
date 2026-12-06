@@ -148,15 +148,15 @@ struct Args {
     #[arg(long)]
     full_out: Option<PathBuf>,
 
-    /// 整片测量时每 N 帧取 1 帧
+    /// 整片测量抽样上限（每 N 帧取 1 帧；窗口越短自动越密，约 60s 当量）
     #[arg(long, default_value_t = 10)]
     full_skip: u32,
 
-    /// 整片测量起始时间（秒，默认 0 = 从头）
+    /// 整片测量起始时间（秒，默认 0 = 从头；起点 + 时长超出片长时自动改为从头测）
     #[arg(long, default_value_t = 0.0)]
     full_measure_start: f64,
 
-    /// 整片测量时长上限（秒，默认 600 = 前 10 分钟；0 = 测到片尾）
+    /// 整片测量时长上限（秒，默认 600 = 10 分钟；0 = 测到片尾）
     #[arg(long, default_value_t = 600.0)]
     full_measure_sec: f64,
 

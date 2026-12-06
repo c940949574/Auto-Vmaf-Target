@@ -1076,9 +1076,20 @@ impl App {
         self.zoom_base = native;
         self.ui_zoom = z;
         ctx.set_pixels_per_point(native * z);
-        // 缩放要下一帧才真正生效，尺寸修正放到 fix_window_size 里等密度稳定
-        self.size_fix = 1;
+        // 只改界面密度，不动窗口：用户拖出来的大小要保住，内容溢出交给滚动条
         self.persist_quiet();
+    }
+
+    /// 日志上限：批处理连着跑十几个文件会堆到几万行，超了就从最早的开始丢。
+    fn trim_log(&mut self) {
+        const KEEP: usize = 6000;
+        const DROP: usize = 2000;
+        if self.log.len() > KEEP {
+            let dropped = DROP.min(self.log.len());
+            self.log.drain(0..dropped);
+            self.log
+                .insert(0, format!("（日志过长，已裁掉最早的 {dropped} 行）"));
+        }
     }
 
     /// 只写偏好文件、不往日志里塞「设置已保存」，给缩放/主题这种高频操作用。
@@ -1167,7 +1178,7 @@ impl App {
         let z = Self::clamp_zoom(self.ui_zoom);
         self.zoom_base = native;
         ctx.set_pixels_per_point(native * z);
-        // 密度变了，窗口的物理尺寸也要跟着改回设计版面
+        // 窗口大小保持不动（用户自己拖过就尊重它），只在启动时兜底一次别跑到屏外
         self.size_fix = 1;
         self.log.push(format!(
             "界面像素密度 {:.2}（系统 {native:.2} × 界面 {z:.2}），系统缩放 {:.0}%",
@@ -1193,9 +1204,10 @@ impl App {
         ctx.set_pixels_per_point(target);
     }
 
-    /// 缩放改了之后，把窗口改回「设计尺寸 × 当前密度」（屏幕装不下时按工作区兜底）。
-    /// InnerSize 走 eframe 会被系统密度再折一次，高缩放下等于没动，
-    /// 所以直接按物理像素改窗口。
+    /// 启动兜底：窗口比工作区还大、或有一半跑到屏幕外时，夹回工作区内。
+    ///
+    /// 尺寸本身不改成设计值——用户自己拖出来的窗口大小要保住（eframe 也持久化窗口几何）。
+    /// 想要设计版面就在缩放菜单里点「窗口改回设计尺寸」。
     #[cfg(not(target_os = "android"))]
     fn fix_window_size(&mut self, ctx: &egui::Context) {
         if self.size_fix == 0 {
@@ -1208,22 +1220,10 @@ impl App {
             return;
         }
         self.size_fix -= 1;
-        let ppp = ctx.pixels_per_point();
-        let before = ctx.screen_rect().size();
-        self.dpi_debug("resize-before", ctx);
-        let ok = crate::dpi::resize_to_design(ppp);
-        let design = crate::dpi::DESIGN_SIZE;
-        // 尺寸没变就不刷日志，避免每次启动都多一行噪音
-        let drifted = (before.x - design[0]).abs() > 1.0 || (before.y - design[1]).abs() > 1.0;
-        if !ok || drifted {
+        self.dpi_debug("clamp-before", ctx);
+        if let Some([w0, h0, w1, h1]) = crate::dpi::clamp_window_to_work_area() {
             self.log.push(format!(
-                "窗口校正（界面缩放 {:.0}%，密度 {ppp:.2}）：校正前 {:.0}×{:.0} → 设计 {:.0}×{:.0}{}",
-                self.ui_zoom * 100.0,
-                before.x,
-                before.y,
-                design[0],
-                design[1],
-                if ok { "" } else { "（未找到窗口，已跳过）" }
+                "窗口超出屏幕工作区，已夹回：{w0}×{h0} → {w1}×{h1}（物理像素）"
             ));
         }
     }
@@ -1312,6 +1312,22 @@ impl App {
                 }
                 if ui.button("重置   Ctrl 0").clicked() {
                     self.set_zoom(&ctx, 1.0);
+                    ui.close_menu();
+                }
+                ui.separator();
+                if ui
+                    .button("窗口改回设计尺寸")
+                    .on_hover_text(
+                        "拉回 1100×820（按当前缩放换算）；平时窗口大小随便拖，不会被程序改动",
+                    )
+                    .clicked()
+                {
+                    crate::dpi::resize_to_design(ctx.pixels_per_point());
+                    self.log.push(format!(
+                        "窗口已改回设计尺寸 {:.0}×{:.0}（逻辑点）",
+                        crate::dpi::DESIGN_SIZE[0],
+                        crate::dpi::DESIGN_SIZE[1]
+                    ));
                     ui.close_menu();
                 }
             })
@@ -1525,6 +1541,15 @@ impl App {
         self.start_queue(files);
     }
 
+    /// 入口带文件启动（命令行参数 / 拖到 exe 图标上）：直接当批处理队列跑。
+    pub fn queue_from_args(&mut self, files: Vec<PathBuf>) {
+        let files: Vec<PathBuf> = files.into_iter().filter(|p| p.is_file()).collect();
+        if files.is_empty() {
+            return;
+        }
+        self.start_queue(files);
+    }
+
     fn start_queue(&mut self, mut files: Vec<PathBuf>) {
         files.sort();
         files.dedup();
@@ -1569,7 +1594,7 @@ impl App {
             if !self.load_first(&next) {
                 continue; // 文件被删，跳过，继续下一个
             }
-            self.start();
+            self.start_keep_log();
             return true;
         }
         false
@@ -1704,6 +1729,15 @@ impl App {
     }
 
     fn start(&mut self) {
+        self.start_inner(false);
+    }
+
+    /// 批处理推进到下一个文件：日志不清空，接着往上叠，上一个文件的处理过程还能翻回去看。
+    fn start_keep_log(&mut self) {
+        self.start_inner(true);
+    }
+
+    fn start_inner(&mut self, keep_log: bool) {
         // seed 填 0 = 这次随便给一组：先定下来再组 cfg，日志里留痕才能复现
         let mut seed_note = None;
         if self.random_clips > 0 && self.seed == 0 {
@@ -1724,7 +1758,19 @@ impl App {
         self.partial_out = None;
         self.running = true;
         self.progress = 0.0;
-        self.log.clear();
+        if keep_log {
+            // 只有手动开始的单文件才会清屏，批处理里保留历史
+            let name = self
+                .video
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "?".into());
+            self.log.push(format!("──────── 开始处理：{name} ────────"));
+            self.trim_log();
+        } else {
+            self.log.clear();
+        }
         self.rows.clear();
         if let Some(n) = seed_note {
             self.log.push(n);
@@ -1867,7 +1913,7 @@ impl App {
         let start_note = if cfg.full_measure_start.map(|s| s > 0.0).unwrap_or(false) {
             format!("从第 {:.0}s 起，", cfg.full_measure_start.unwrap())
         } else {
-            String::new()
+            "从头起，".to_string()
         };
         let sec_note = if cfg.full_measure_sec.map(|s| s > 0.0).unwrap_or(false) {
             format!("测前 {:.0}s", cfg.full_measure_sec.unwrap())
@@ -2311,7 +2357,12 @@ impl App {
                         self.advance_queue();
                     }
                 }
-                Ev::Log(s) => self.log.push(s),
+                Ev::Log(s) => {
+                    self.log.push(s);
+                    if self.log.len() > 6000 {
+                        self.trim_log();
+                    }
+                }
                 Ev::Progress(p) => self.progress = p,
                 Ev::EncodeProgress(p) => {
                     self.progress = p.pct;
@@ -2341,8 +2392,15 @@ impl App {
                     // 搜索算法保持用户当前选择（默认曲线逼近），跑完不复位
                     // 批处理：记录本文件结果，队列未空且没在自动压缩时推进下一个
                     if let Some(name) = self.video.as_ref().and_then(|p| p.file_name()) {
-                        self.batch_rows
-                            .push((name.to_string_lossy().into_owned(), self.rows.clone()));
+                        let fname = name.to_string_lossy().into_owned();
+                        // 批处理保留日志时，每个文件收尾留一条结论，方便回看上一个文件
+                        let verdict = match global_recommendation(&self.rows) {
+                            Some(b) => format!("建议 {b} kbps"),
+                            None => "没有达标片段".to_string(),
+                        };
+                        self.batch_rows.push((fname.clone(), self.rows.clone()));
+                        self.log
+                            .push(format!("──────── 文件结束：{fname}（{verdict}）────────"));
                     }
                     // 整片压缩的默认码率跟着建议值走，用户可以再改
                     if let Some(best) = global_recommendation(&self.rows) {
@@ -3322,7 +3380,7 @@ impl eframe::App for App {
             ui.label(egui::RichText::new("全片处理").strong());
             ui.label(
                 egui::RichText::new(
-                    "按下面的码率压整片，再测 VMAF/PSNR（抽样每 10 帧取 1 帧，默认从第 0s 起测 600s；时长设 0 测到片尾）",
+                    "按下面的码率压整片，再测 VMAF/PSNR（抽样填的是上限，窗口越短自动越密；起点+时长放不下时自动从头测）",
                 )
                 .small()
                 .weak(),
@@ -3359,8 +3417,8 @@ impl eframe::App for App {
                         .suffix(" s"),
                 )
                 .on_hover_text(
-                    "全片测量从第 N 秒开始（默认 0 = 从头）；原片和成品同步 seek，帧仍对齐。\
-                     只影响测量，不影响压缩。",
+                    "全片测量从第 N 秒开始（0 = 从头）。起点 + 时长超出片长时自动改为从头测，\
+                     不会只测个尾巴。原片和成品同步 seek，帧仍对齐；只影响测量，不影响压缩。",
                 );
                 ui.label("时长");
                 ui.add(
@@ -3371,7 +3429,7 @@ impl eframe::App for App {
                 )
                 .on_hover_text(
                     "从起点开始最多测 N 秒（默认 600s = 10 分钟）；长片全量比较太慢。\
-                     设 0 = 测到片尾。只影响测量，不影响压缩。",
+                     设 0 = 测到片尾。抽样会跟着窗口自动加密；只影响测量，不影响压缩。",
                 );
                 // 压缩按钮固定在「全片处理」区，文案随处理目标变化
                 match self.audio_target {
@@ -3617,6 +3675,13 @@ impl eframe::App for App {
                     .clicked()
                 {
                     self.log_scroll_bottom = true;
+                }
+                if ui
+                    .button("清空")
+                    .on_hover_text("清掉全部日志（批处理时会保留上一个文件的记录，想清可以手动点这里）")
+                    .clicked()
+                {
+                    self.log.clear();
                 }
             });
             let do_scroll = self.log_scroll_bottom;
