@@ -1,3 +1,6 @@
+use crate::theme::{
+    Theme, apply_style, follows_system, read_system_dark, theme_dark_for, theme_mode_label,
+};
 use crate::{
     EncodeProgress, EncoderInfo, FullReport, Meta, MetricSet, ModelInfo, Row, SearchConfig,
     TargetMetric, auto_cap_kbps, codec_tag, default_full_output_in, default_preset,
@@ -12,6 +15,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+/// 界面缩放档位（顶部菜单里列的）
+const ZOOM_STEPS: [f32; 7] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 2.0];
+/// 快捷键 / 菜单按钮的单步幅度
+const ZOOM_STEP: f32 = 0.1;
 
 pub enum Ev {
     Detected {
@@ -109,6 +118,20 @@ struct GuiPrefs {
     audio_video_mux: bool,
     audio_video_kbps: u32,
     keep_partial: bool,
+    /// 主题：system（跟随系统）/ light / dark
+    #[serde(default = "default_theme_mode")]
+    theme_mode: String,
+    /// 界面缩放倍率：1.0 = 100%，限制在 0.7~2.0
+    #[serde(default = "default_ui_zoom")]
+    ui_zoom: f32,
+}
+
+fn default_theme_mode() -> String {
+    "system".into()
+}
+
+fn default_ui_zoom() -> f32 {
+    1.0
 }
 
 fn default_vmaf_tol_down() -> f64 {
@@ -331,6 +354,8 @@ impl Default for GuiPrefs {
             audio_video_mux: true,
             audio_video_kbps: 0,
             keep_partial: false,
+            theme_mode: default_theme_mode(),
+            ui_zoom: 1.0,
         }
     }
 }
@@ -388,6 +413,8 @@ impl GuiPrefs {
             audio_video_mux: app.audio_video_mux,
             audio_video_kbps: app.audio_video_kbps,
             keep_partial: app.keep_partial,
+            theme_mode: app.theme_mode.clone(),
+            ui_zoom: app.ui_zoom,
         }
     }
 }
@@ -434,6 +461,13 @@ impl GuiPrefs {
         if self.tune.trim().is_empty() {
             self.tune = "hq".into();
         }
+        if !matches!(self.theme_mode.as_str(), "system" | "light" | "dark") {
+            self.theme_mode = default_theme_mode();
+        }
+        if !self.ui_zoom.is_finite() {
+            self.ui_zoom = 1.0;
+        }
+        self.ui_zoom = App::clamp_zoom(self.ui_zoom);
         self
     }
 }
@@ -470,6 +504,15 @@ fn parse_audio_target_key(s: &str) -> crate::audio::AudioTarget {
         "video" => AudioTarget::Video,
         _ => AudioTarget::Both,
     }
+}
+
+/// 启动前读取上次保存的界面缩放：窗口初始尺寸要用，而这时 App 还没构造。
+pub fn load_ui_zoom() -> f32 {
+    std::fs::read_to_string(platform::prefs_path())
+        .ok()
+        .and_then(|s| serde_json::from_str::<GuiPrefs>(&s).ok())
+        .map(|p| p.sanitized().ui_zoom)
+        .unwrap_or(1.0)
 }
 
 pub struct App {
@@ -601,6 +644,23 @@ pub struct App {
     keep_partial: bool,
     /// 当前正在写出的文件，强停后用于清理半成品
     partial_out: Option<PathBuf>,
+    // ---- 外观：深浅主题 / 界面缩放 ----
+    /// 当前调色板（深 / 浅两套）
+    th: Theme,
+    /// system / light / dark
+    theme_mode: String,
+    /// 界面缩放倍率，1.0 = 100%
+    ui_zoom: f32,
+    /// 系统像素密度基准 = pixels_per_point ÷ ui_zoom
+    zoom_base: f32,
+    /// 启动后还没恢复上次保存的缩放（DPI 密度要等窗口建好才准）
+    zoom_restore: bool,
+    /// 缩放改了之后，还要修正几次窗口物理尺寸
+    size_fix: u8,
+    /// 进程启动时刻
+    started: Instant,
+    /// 上次检查系统主题的时刻（跟随系统时每 5 秒一次）
+    last_theme_check: Instant,
 }
 
 #[cfg(target_os = "android")]
@@ -853,6 +913,11 @@ impl App {
             .and_then(|s| serde_json::from_str::<GuiPrefs>(s).ok())
             .unwrap_or_default()
             .sanitized();
+        // 外观：先套配色，再关掉 egui 内建的 Ctrl±/Ctrl0——
+        // 那条路径只改 Context::zoom_factor，不落盘，和「缩放存进设置」冲突。
+        let th = Theme::new(theme_dark_for(&prefs.theme_mode));
+        apply_style(&cc.egui_ctx, &th);
+        cc.egui_ctx.options_mut(|o| o.zoom_with_keyboard = false);
         // 暂存目录在 App 构造前就要生效（检测/探测阶段也可能建临时目录）
         crate::set_temp_root(if prefs.temp_dir.trim().is_empty() {
             None
@@ -981,7 +1046,320 @@ impl App {
             audio_analyzing: false,
             audio_encode_pending: false,
             tx,
+            th,
+            theme_mode: prefs.theme_mode.clone(),
+            ui_zoom: prefs.ui_zoom,
+            zoom_base: 0.0,
+            zoom_restore: true,
+            size_fix: 0,
+            started: Instant::now(),
+            last_theme_check: Instant::now(),
         }
+    }
+
+    // ---------------- 外观：主题 / 界面缩放 ----------------
+
+    /// 缩放值规整：留两位小数，夹在 70%~200%
+    fn clamp_zoom(z: f32) -> f32 {
+        ((z.clamp(0.7, 2.0) * 100.0).round() / 100.0).clamp(0.7, 2.0)
+    }
+
+    /// 应用界面缩放：快捷键、Ctrl+滚轮、顶部菜单都走这里。
+    fn set_zoom(&mut self, ctx: &egui::Context, z: f32) {
+        let z = Self::clamp_zoom(z);
+        if (self.ui_zoom - z).abs() < 0.001 {
+            return;
+        }
+        // 基准永远是系统密度（native），界面缩放只乘在这一层上，
+        // 这样反复缩放不会累乘，换屏也会自动跟着新密度走。
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.5);
+        self.zoom_base = native;
+        self.ui_zoom = z;
+        ctx.set_pixels_per_point(native * z);
+        // 缩放要下一帧才真正生效，尺寸修正放到 fix_window_size 里等密度稳定
+        self.size_fix = 1;
+        self.persist_quiet();
+    }
+
+    /// 只写偏好文件、不往日志里塞「设置已保存」，给缩放/主题这种高频操作用。
+    fn persist_quiet(&mut self) {
+        let path = platform::prefs_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&GuiPrefs::from_app(self)) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    /// 切主题：system / light / dark，改完立刻落盘。
+    fn set_theme_mode(&mut self, ctx: &egui::Context, mode: &str) {
+        let mode = match mode {
+            "dark" | "light" => mode,
+            _ => "system",
+        };
+        if self.theme_mode == mode {
+            return;
+        }
+        self.theme_mode = mode.to_string();
+        self.th = Theme::new(theme_dark_for(mode));
+        apply_style(ctx, &self.th);
+        self.persist_quiet();
+    }
+
+    /// 跟随系统时每 5 秒查一次注册表；手动选过浅/深就不再被覆盖。
+    fn tick_system_theme(&mut self, ctx: &egui::Context) {
+        if !follows_system(&self.theme_mode)
+            || self.last_theme_check.elapsed() < Duration::from_secs(5)
+        {
+            return;
+        }
+        self.last_theme_check = Instant::now();
+        let sys_dark = read_system_dark();
+        if sys_dark != self.th.dark {
+            self.th = Theme::new(sys_dark);
+            apply_style(ctx, &self.th);
+        }
+    }
+
+    /// 排查 DPI / 界面缩放问题时把关键数字写到临时文件；
+    /// 只有设了环境变量 AVT_DPI_DEBUG 才有输出，平时零开销。
+    fn dpi_debug(&self, tag: &str, ctx: &egui::Context) {
+        if std::env::var_os("AVT_DPI_DEBUG").is_none() {
+            return;
+        }
+        let native = ctx.native_pixels_per_point().unwrap_or(-1.0);
+        let size = ctx.screen_rect().size();
+        let line = format!(
+            "{tag}: ppp={:.2} native={native:.2} base={:.2} logical={:.0}x{:.0} sys={:.2} zoom={:.2}\n",
+            ctx.pixels_per_point(),
+            self.zoom_base,
+            size.x,
+            size.y,
+            crate::dpi::system_scale(),
+            self.ui_zoom
+        );
+        let path = std::env::temp_dir().join("avt_dpi_debug.txt");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
+    /// 启动后恢复上次的 uiZoom。
+    ///
+    /// 两个坑：
+    /// 1. eframe 会把 egui memory 里的 `zoom_factor` 一起持久化，上次缩到 150% 的话，
+    ///    启动那一刻 ppp 已经是「系统 2.0 × 1.5 = 3.0」了。所以基准必须取
+    ///    `native_pixels_per_point()`（纯系统密度），不能再拿当前 ppp 当基准，
+    ///    否则 3.0 × 1.5 = 4.5，越启动越大。
+    /// 2. eframe 要到窗口建好之后才把系统缩放填进来，太早写会被压回 1.0，
+    ///    所以等 700ms 再动手。
+    fn restore_zoom(&mut self, ctx: &egui::Context) {
+        if !self.zoom_restore || self.started.elapsed() < Duration::from_millis(700) {
+            return;
+        }
+        self.zoom_restore = false;
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.5);
+        let z = Self::clamp_zoom(self.ui_zoom);
+        self.zoom_base = native;
+        ctx.set_pixels_per_point(native * z);
+        // 密度变了，窗口的物理尺寸也要跟着改回设计版面
+        self.size_fix = 1;
+        self.log.push(format!(
+            "界面像素密度 {:.2}（系统 {native:.2} × 界面 {z:.2}），系统缩放 {:.0}%",
+            native * z,
+            crate::dpi::system_scale() * 100.0
+        ));
+        self.dpi_debug("restore", ctx);
+    }
+
+    /// 窗口被拖到另一块屏（或系统缩放被改）时 native 密度会变，
+    /// 这里按「新密度 × 界面缩放」重算，避免在 100% 屏上设的缩放带到 150% 屏就错位。
+    fn sync_zoom(&mut self, ctx: &egui::Context) {
+        if self.zoom_restore {
+            return;
+        }
+        let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.5);
+        let target = native * Self::clamp_zoom(self.ui_zoom);
+        if (ctx.pixels_per_point() - target).abs() <= 0.05 {
+            self.zoom_base = native;
+            return;
+        }
+        self.zoom_base = native;
+        ctx.set_pixels_per_point(target);
+    }
+
+    /// 缩放改了之后，把窗口改回「设计尺寸 × 当前密度」（屏幕装不下时按工作区兜底）。
+    /// InnerSize 走 eframe 会被系统密度再折一次，高缩放下等于没动，
+    /// 所以直接按物理像素改窗口。
+    #[cfg(not(target_os = "android"))]
+    fn fix_window_size(&mut self, ctx: &egui::Context) {
+        if self.size_fix == 0 {
+            return;
+        }
+        let target_ppp =
+            ctx.native_pixels_per_point().unwrap_or(1.0).max(0.5) * Self::clamp_zoom(self.ui_zoom);
+        // 缩放要下一帧才真正生效，密度没稳定之前量出来的尺寸会误导
+        if (ctx.pixels_per_point() - target_ppp).abs() > 0.01 {
+            return;
+        }
+        self.size_fix -= 1;
+        let ppp = ctx.pixels_per_point();
+        let before = ctx.screen_rect().size();
+        self.dpi_debug("resize-before", ctx);
+        let ok = crate::dpi::resize_to_design(ppp);
+        let design = crate::dpi::DESIGN_SIZE;
+        // 尺寸没变就不刷日志，避免每次启动都多一行噪音
+        let drifted = (before.x - design[0]).abs() > 1.0 || (before.y - design[1]).abs() > 1.0;
+        if !ok || drifted {
+            self.log.push(format!(
+                "窗口校正（界面缩放 {:.0}%，密度 {ppp:.2}）：校正前 {:.0}×{:.0} → 设计 {:.0}×{:.0}{}",
+                self.ui_zoom * 100.0,
+                before.x,
+                before.y,
+                design[0],
+                design[1],
+                if ok { "" } else { "（未找到窗口，已跳过）" }
+            ));
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    fn fix_window_size(&mut self, _ctx: &egui::Context) {}
+
+    /// 每帧开头处理外观：主题跟随、恢复缩放、换屏纠正、窗口尺寸兜底、快捷键。
+    fn handle_view(&mut self, ctx: &egui::Context) {
+        self.tick_system_theme(ctx);
+        self.restore_zoom(ctx);
+        self.sync_zoom(ctx);
+        self.fix_window_size(ctx);
+
+        let cmd = egui::Modifiers {
+            command: true,
+            ..Default::default()
+        };
+        let (zin, zout, zreset) = ctx.input_mut(|i| {
+            // Windows 上 Ctrl+= 报 Equals、Ctrl+Shift+= 才是 Plus，两个都认
+            let zin = i.consume_key(cmd, egui::Key::Plus) || i.consume_key(cmd, egui::Key::Equals);
+            let zout = i.consume_key(cmd, egui::Key::Minus);
+            let zreset = i.consume_key(cmd, egui::Key::Num0);
+            (zin, zout, zreset)
+        });
+        if zreset {
+            self.set_zoom(ctx, 1.0);
+        } else if zin {
+            self.set_zoom(ctx, self.ui_zoom + ZOOM_STEP);
+        } else if zout {
+            self.set_zoom(ctx, self.ui_zoom - ZOOM_STEP);
+        } else {
+            // Ctrl + 滚轮：和浏览器、编辑器一个习惯（egui 内建只处理 Ctrl±/0，这条得自己接）
+            let zd = ctx.input(|i| i.zoom_delta());
+            if (zd - 1.0).abs() > 0.001 {
+                self.set_zoom(ctx, self.ui_zoom * zd);
+            }
+        }
+    }
+
+    /// 顶部 header 右侧：主题切换 + 界面缩放。
+    /// 调用方已经处在 right_to_left 布局里，这里只管按「从右往左」的顺序加控件。
+    fn view_controls(&mut self, ui: &mut egui::Ui) {
+        let ctx = ui.ctx().clone();
+
+        // ---------- 界面缩放（最右） ----------
+        // 两个菜单按钮处在同一个 Ui 里，必须用 push_id 隔开各自的 bar_id，
+        // 否则共用一个 BarState，点 A 会弹出 B 的菜单。
+        let cur_zoom = self.ui_zoom;
+        ui.push_id("ui_zoom_menu", |ui| {
+            ui.menu_button(format!("{}%", (cur_zoom * 100.0).round() as i32), |ui| {
+                ui.label(
+                    egui::RichText::new("界面缩放（只影响界面，不改窗口尺寸）")
+                        .small()
+                        .weak(),
+                );
+                ui.label(
+                    egui::RichText::new(format!(
+                        "系统缩放 {:.0}% × 界面 {:.0}% = 实际 {:.0}%",
+                        crate::dpi::system_scale() * 100.0,
+                        cur_zoom * 100.0,
+                        crate::dpi::system_scale() * cur_zoom * 100.0
+                    ))
+                    .small()
+                    .weak(),
+                );
+                ui.separator();
+                for z in ZOOM_STEPS {
+                    let active = (cur_zoom - z).abs() < 0.005;
+                    if ui
+                        .selectable_label(active, format!("{}%", (z * 100.0).round() as i32))
+                        .clicked()
+                    {
+                        self.set_zoom(&ctx, z);
+                        ui.close_menu();
+                    }
+                }
+                ui.separator();
+                if ui.button("放大   Ctrl +").clicked() {
+                    self.set_zoom(&ctx, cur_zoom + ZOOM_STEP);
+                    ui.close_menu();
+                }
+                if ui.button("缩小   Ctrl -").clicked() {
+                    self.set_zoom(&ctx, cur_zoom - ZOOM_STEP);
+                    ui.close_menu();
+                }
+                if ui.button("重置   Ctrl 0").clicked() {
+                    self.set_zoom(&ctx, 1.0);
+                    ui.close_menu();
+                }
+            })
+            .response
+            .on_hover_text(format!(
+                "界面缩放：Ctrl + / Ctrl - / Ctrl 0，或 Ctrl + 滚轮，范围 70%~200%\n\
+             实际放大 = 系统缩放 {:.0}% × 界面 {:.0}%",
+                crate::dpi::system_scale() * 100.0,
+                cur_zoom * 100.0
+            ));
+        });
+
+        ui.separator();
+
+        // ---------- 主题 ----------
+        ui.push_id("ui_theme_menu", |ui| {
+            ui.menu_button(
+                format!("主题：{}", theme_mode_label(&self.theme_mode)),
+                |ui| {
+                    for (key, label) in
+                        [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")]
+                    {
+                        if ui.selectable_label(self.theme_mode == key, label).clicked() {
+                            self.set_theme_mode(&ctx, key);
+                            ui.close_menu();
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "系统当前：{}",
+                            if read_system_dark() {
+                                "深色"
+                            } else {
+                                "浅色"
+                            }
+                        ))
+                        .small()
+                        .weak(),
+                    );
+                },
+            )
+            .response
+            .on_hover_text(format!(
+                "当前配色：{}。跟随系统时每 5 秒同步一次；手动选过深色/浅色后就不再被覆盖",
+                self.th.label()
+            ));
+        });
     }
 
     /// 恢复默认设置：清掉偏好影响，避免坏值卡住（下次启动也保持默认）
@@ -2131,32 +2509,52 @@ impl eframe::App for App {
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.drain_events();
+        // 外观（主题/缩放/快捷键）要在任何控件吃键盘之前处理
+        self.handle_view(ctx);
         if self.detecting || self.running || self.full_encoding || self.full_measuring {
             ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        } else if follows_system(&self.theme_mode) {
+            // 跟随系统配色：不用 120ms 那么勤，2 秒看一眼就够
+            ctx.request_repaint_after(Duration::from_secs(2));
         }
 
         egui::TopBottomPanel::top("header").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                // 应用 logo：原始 RGBA 纹理，走 GPU 直传，不依赖图片解码器
-                #[cfg(not(target_os = "android"))]
-                if let Some(logo) = &self.logo {
-                    ui.image((logo.id(), egui::vec2(22.0, 22.0)));
-                }
-                // 窗口标题栏已有应用名，这里不再重复标题，只放 ffmpeg 信息
-                if self.detecting {
-                    ui.spinner();
-                    ui.label("正在检测本机硬件编码器与 VMAF 模型…");
-                } else {
-                    ui.label(egui::RichText::new(&self.ffmpeg_ver).small().weak());
-                    if !self.ffmpeg_has_vmaf {
-                        ui.colored_label(egui::Color32::RED, "此 ffmpeg 不带 libvmaf");
-                    }
-                }
+                // 右侧控件贴在右边：RTL 布局里先加的靠右，
+                // 之后用一层 LTR 占住剩下的宽度，把 logo/版本串推到最左边。
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.view_controls(ui);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        // 应用 logo：原始 RGBA 纹理，走 GPU 直传，不依赖图片解码器
+                        #[cfg(not(target_os = "android"))]
+                        if let Some(logo) = &self.logo {
+                            ui.image((logo.id(), egui::vec2(22.0, 22.0)));
+                        }
+                        // 窗口标题栏已有应用名，这里不再重复标题，只放 ffmpeg 信息
+                        if self.detecting {
+                            ui.spinner();
+                            ui.label("正在检测本机硬件编码器与 VMAF 模型…");
+                        } else {
+                            if !self.ffmpeg_has_vmaf {
+                                ui.colored_label(self.th.bad, "不带 libvmaf ⚠");
+                            }
+                            // 版本串很长：占满剩余宽度并省略，避免把右侧两个菜单挤出窗口
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&self.ffmpeg_ver).small().weak(),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                });
             });
         });
 
         egui::CentralPanel::default().show(ctx, |ui| {
-            egui::ScrollArea::vertical()
+            // both：界面放大后单行控件可能比窗口宽，给一条横向滚动条兜底，
+            // 不然右侧的输入框会被直接裁掉、够不着。
+            egui::ScrollArea::both()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
             ui.add_space(4.0);
@@ -3181,7 +3579,7 @@ impl eframe::App for App {
                             ui.label(egui::RichText::new(&rec.reason).small().weak());
                         });
                         if let Some(w) = &rec.warning {
-                            ui.colored_label(egui::Color32::YELLOW, w);
+                            ui.colored_label(self.th.warn, w);
                         }
                     }
                     ui.horizontal_wrapped(|ui| {
@@ -3276,7 +3674,7 @@ impl App {
                                 ui.strong(&e.label);
                                 ui.weak(&e.name);
                                 if !e.usable {
-                                    ui.colored_label(egui::Color32::GRAY, "不可用");
+                                    ui.colored_label(self.th.muted, "不可用");
                                 }
                                 ui.hyperlink_to("文档", doc.url);
                             });

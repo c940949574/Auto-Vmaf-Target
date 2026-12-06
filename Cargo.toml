@@ -1,6 +1,6 @@
 [package]
 name = "AutoVmafTarget"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "Find the minimum hardware-encoder bitrate that reaches a target VMAF on sampled clips"
 license = "MIT"
@@ -35,6 +35,10 @@ rustfft = "6"
 # rfd 在 Android 下没有可用 backend，会直接编译失败（E0277），必须平台隔离
 [target.'cfg(not(target_os = "android"))'.dependencies]
 rfd = "0.15"
+
+# 读注册表 AppsUseLightTheme，判断系统是深色还是浅色（跟随系统主题用）
+[target.'cfg(windows)'.dependencies]
+winreg = "0.52"
 
 # Android 只在目标平台编译，不影响 Windows 构建
 [target.'cfg(target_os = "android")'.dependencies]

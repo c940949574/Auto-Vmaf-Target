@@ -19,7 +19,10 @@ mod util;
 pub mod android_media;
 pub mod audio;
 pub mod docs;
+// 窗口 DPI 感知/初始尺寸：bin/gui.rs 在 App 构造前就要用，必须对外
+pub mod dpi;
 pub mod gui_app;
+mod theme;
 
 pub use config::*;
 pub use control::*;

@@ -11,6 +11,8 @@
 
 支持两种编码器：硬件（NVENC / QSV / AMF / VAAPI / MF / Vulkan / D3D12VA）与软件（x264 / x265 / SVT-AV1 / libaom / rav1e / VP9 / vvenc）。GUI + CLI 双入口。
 
+当前版本 **v1.1.0**（CLI `--version` 可查），版本号取自 `Cargo.toml`；GitHub 上 `v*` tag 发正式版，日常 push 发 `dev-*` 预览版。
+
 ## 工作原理
 
 1. `ffprobe` 读时长、分辨率、帧率、**原片码率**
@@ -50,6 +52,22 @@ cargo build --release
 ### GUI
 
 双击 `AutoVmafTargetGui.exe`：选视频 → 选编码器（可用在前，不支持的置灰沉底）→ 填目标 VMAF（默认 90）→ 选模型或「按视频推荐」→ 开始搜索。高级参数里可以开关 XPSNR。结果可导出 CSV。窗口可缩放，下拉框尺寸随窗口自适应。
+
+#### 界面外观：深浅主题与整体缩放
+
+右上角两个入口，选择会写进偏好文件（`%APPDATA%\AutoVmafTarget\prefs.json`），下次启动沿用。
+
+| 入口 | 选项 | 说明 |
+|---|---|---|
+| 主题 | 跟随系统 / 浅色 / 深色 | 跟随系统时每 5 秒读一次注册表 `AppsUseLightTheme`，系统切换深色模式后界面跟着变；手动选过浅色/深色后不再被系统覆盖 |
+| 缩放 | 75% / 90% / 100% / 110% / 125% / 150% / 200% | 只放大界面，不影响任何视频处理参数 |
+
+快捷键：`Ctrl +`（放大 10%）、`Ctrl -`（缩小 10%）、`Ctrl 0`（回 100%）、`Ctrl + 滚轮`。
+
+缩放的「实际放大」= **系统缩放 × 界面缩放**，菜单里会直接写出来（例如 200% × 150% = 300%）。窗口本身按设计尺寸 1100×820 × 界面缩放计算，并夹取到所在显示器工作区的 96%，放大后不会有一半跑到屏幕外；缩放改完的下一帧会把窗口尺寸校正回设计尺寸，所以 150% 得到的是「同样多的内容、字更大」，而不是「窗口被撑爆」。中央区支持横向滚动，200% 下也能摸到最右侧控件。
+
+实现上和 [BililiveRecorder 的 Rust GUI](https://github.com/BililiveRecorder/BililiveRecorder) 同一套思路：`src/theme.rs` 管两套调色板（只改 `Visuals` 颜色，不动 `spacing`，避免布局回归），`src/dpi.rs` 管 DPI 感知与窗口尺寸校正。缩放的基准固定为 `native_pixels_per_point()`——eframe 会把 egui 的 `zoom_factor` 一起持久化，拿 `pixels_per_point()` 当基准会在重启后越放越大。
+
 
 ### CLI
 
