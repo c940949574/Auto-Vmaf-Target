@@ -492,17 +492,80 @@ fn search_one(
     Ok((best, cache[&best], trials))
 }
 
-/// 探测点选点规则（AVT_PROBE_RULE，默认 default）：
-/// - default : 低 / 中 / 高（索引均匀）
+/// 探测点选点规则（AVT_PROBE_RULE，默认 target）：
+/// - target  : 围绕经验目标码率取 低/中/高 三档（默认）
+/// - default : 低 / 中 / 高（索引均匀，4K 会跳过 4000 档）
 /// - pct     : 目标码率上限的 10% / 30% / 75%
 fn probe_rule_name() -> String {
-    std::env::var("AVT_PROBE_RULE").unwrap_or_else(|_| "default".into())
+    std::env::var("AVT_PROBE_RULE").unwrap_or_else(|_| "target".into())
+}
+
+/// 经验目标码率（kbps）：目标 VMAF 90 附近，编码器大致需要 `w·h·fps·0.015`。
+///
+/// 量级校验：4K60 ≈ 7.5 Mbps、4K30 ≈ 3.7 Mbps、1080p30 ≈ 0.93 Mbps，
+/// 与实测（4K 游戏内容达标 4~6 Mbps、1080p 2~3 Mbps）同量级。
+/// 只用来挑首轮探测档位，不参与最终判定，偏差由后续拟合/二分纠正。
+pub(crate) fn expected_rate_kbps(meta: &Meta) -> f64 {
+    let fps = if meta.fps.is_finite() && meta.fps > 1.0 {
+        meta.fps
+    } else {
+        30.0
+    };
+    (f64::from(meta.width) * f64::from(meta.height) * fps * 0.015 / 1000.0).max(50.0)
+}
+
+/// 阶梯里离 `want` 最近的档位。
+fn nearest_rate(rates: &[u32], want: f64) -> u32 {
+    rates
+        .iter()
+        .copied()
+        .min_by(|a, b| {
+            (f64::from(*a) - want)
+                .abs()
+                .total_cmp(&(f64::from(*b) - want).abs())
+        })
+        .unwrap_or(1)
+}
+
+/// 首轮探测点：按经验目标码率取 0.5x / 1x / 4x，覆盖目标最可能落到的量级。
+///
+/// 均匀取索引在 4K 阶梯 `2000/4000/8000/16000/32000/64000` 上会取到
+/// 2000/8000/48000，恰好跳过 4000——而 4K 游戏内容的达标码率常在 4~6 Mbps，
+/// 3 点全落在目标之外，拟合只能外推，然后靠二分多探 7 次。
+pub(crate) fn target_probes(rates: &[u32], meta: &Meta, count: usize) -> Vec<u32> {
+    if count != 3 || rates.len() < 3 {
+        return spread_probes_with_rule(rates, count, "default");
+    }
+    let c = expected_rate_kbps(meta);
+    let mut out: Vec<u32> = Vec::new();
+    // 主选 0.5x / 1x / 4x；三档落在同一阶梯档时（低分辨率常见）再用 8x 往上补，
+    // 保证三个点不重复、且最高点仍在目标量级附近，不会跳到 24 Mbps 这种无意义档。
+    for f in [0.5, 1.0, 4.0, 8.0, 16.0] {
+        if out.len() == count {
+            break;
+        }
+        let r = nearest_rate(rates, c * f);
+        if !out.contains(&r) {
+            out.push(r);
+        }
+    }
+    out.sort_unstable();
+    out
+}
+
+/// 按规则挑首轮探测点。
+fn probe_rates(rates: &[u32], meta: &Meta, count: usize) -> Vec<u32> {
+    match probe_rule_name().as_str() {
+        "pct" => spread_probes_with_rule(rates, count, "pct"),
+        "default" => spread_probes(rates, count),
+        _ => target_probes(rates, meta, count),
+    }
 }
 
 /// 从码率阶梯里挑分散的探测点（默认低 / 中 / 高），用于拟合率失真曲线。
 /// 实测：3~4 个分散点预测 92.5 码率误差 0.1%~4.9%；集中低码率点误差达 17%~41%。
 fn spread_probes(rates: &[u32], count: usize) -> Vec<u32> {
-    spread_probes_with_rule(rates, count, &probe_rule_name())
+    spread_probes_with_rule(rates, count, "default")
 }
 
 pub(crate) fn spread_probes_with_rule(rates: &[u32], count: usize, rule: &str) -> Vec<u32> {
@@ -586,7 +649,7 @@ fn search_one_curve(
         .and_then(|s| s.parse::<usize>().ok())
         .unwrap_or(3)
         .clamp(3, rates.len());
-    let probes = spread_probes(&rates, probe_n);
+    let probes = probe_rates(&rates, meta, probe_n);
     log(&format!(
         "   曲线法[选点={}]：先并行探测 {} kbps",
         probe_rule_name(),

@@ -285,6 +285,50 @@ mod tests {
     }
 
     #[test]
+    fn test_target_probes_cover_4k_target_band() {
+        // 实测（4K 2160 游戏内容，目标 VMAF 90）：达标码率落在 3950 / 5900 kbps，
+        // 而索引均匀取点给出 2000 / 8000 / 48000，恰好跳过 4000 档，
+        // 3 个探针全在目标之外 → 拟合只能外推 → 靠二分多探 7 次。
+        let rates4k = [2000, 4000, 8000, 16000, 32000, 48000];
+        let meta60 = Meta {
+            duration: 600.0,
+            width: 3840,
+            height: 2160,
+            fps: 60.0,
+            bitrate_kbps: Some(64_000),
+        };
+        let p60 = super::target_probes(&rates4k, &meta60, 3);
+        assert!(p60.contains(&4000), "4K60 探针必须覆盖 4000 档: {p60:?}");
+
+        let meta30 = Meta {
+            fps: 30.0,
+            ..meta60.clone()
+        };
+        let p30 = super::target_probes(&rates4k, &meta30, 3);
+        assert!(p30.contains(&4000), "4K30 探针必须覆盖 4000 档: {p30:?}");
+
+        // 经验目标码率要和实测同量级（4K 达标 4~6 Mbps）
+        let c = super::expected_rate_kbps(&meta30);
+        assert!((3000.0..9000.0).contains(&c), "4K 经验码率量级异常: {c}");
+
+        // 1080p 不被带偏到远超目标的档位
+        let rates1080 = [800, 1500, 3000, 6000, 12000, 24000];
+        let meta1080 = Meta {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            bitrate_kbps: Some(8000),
+            ..meta60.clone()
+        };
+        let p = super::target_probes(&rates1080, &meta1080, 3);
+        assert!(p.contains(&800), "1080p 应覆盖低档: {p:?}");
+        assert!(
+            p.iter().all(|&r| r <= 12000),
+            "1080p 探针不应超过 12000: {p:?}"
+        );
+    }
+
+    #[test]
     fn test_bisect_next_rules() {
         let none = |_: u32| false;
 
