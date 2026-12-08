@@ -37,10 +37,10 @@ CLI 同样支持：`AutoVmafTarget.exe -i a.mkv -i b.mkv --dry-run` 或 `--input
 
 | 项 | 值 |
 |---|---|
-| ffmpeg（主用） | `N-129398-gbfce5ca571-20261129`（BtbN master，gpl-shared，win64）`E:\AI-models\ffmpeg-v1\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe` |
-| ffmpeg（备用） | `9.1-full_build-www.gyan.dev` `E:\AI-models\_installers\_ffmpeg\ffmpeg-9.1-full_build\bin\ffmpeg.exe`（内置 libvmaf 只注册了 `vmaf_v0.6.1`） |
+| ffmpeg（主用） | `N-129398-gbfce5ca571-20261129`（BtbN master，gpl-shared，win64）`<程序目录>\ffmpeg\ffmpeg.exe` |
+| ffmpeg（备用） | `9.1-full_build-www.gyan.dev` `<程序目录>\ffmpeg\ffmpeg.exe`（内置 libvmaf 只注册了 `vmaf_v0.6.1`） |
 | VMAF | ffmpeg 内置 libvmaf，可用模型 `vmaf_v1.0.16_3d0h` / `_5d0h` / `_3d0h_2160` / `_1d5h_2160` 与 `vmaf_v0.6.1` |
-| VMAF（独立工具） | `vmaf.exe v3.2.1`（commit `f85a8536`）`E:\AI-models\vmaf_v3.2.1.exe`，本程序不依赖它 |
+| VMAF（独立工具） | `vmaf.exe v3.2.1`（commit `f85a8536`）`<任意目录>\vmaf.exe`，本程序不依赖它 |
 | GPU | RTX 4070 Laptop（AD104），驱动 621.24，支持 AV1 硬件编码 |
 
 程序不写死这些路径：`--ffmpeg` → 内置候选 → `PATH` 依次查找，并校验 `-filters` 是否含 `libvmaf`。
