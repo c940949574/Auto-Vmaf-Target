@@ -329,6 +329,46 @@ mod tests {
     }
 
     #[test]
+    fn test_uhd_auto_relax_tolerance() {
+        // 4K：容差 -0.2/+0.4 → -0.5/+1.0，曲线法按目标 +0.5 求码率
+        let uhd = Meta {
+            duration: 600.0,
+            width: 3840,
+            height: 2160,
+            fps: 60.0,
+            bitrate_kbps: Some(64_000),
+        };
+        let mut cfg = test_cfg();
+        assert!(is_uhd(&uhd));
+        assert!(auto_relax_tolerance(&mut cfg, &uhd));
+        assert_eq!(cfg.vmaf_tol_down, 0.5);
+        assert_eq!(cfg.vmaf_tol_up, 1.0);
+        assert_eq!(curve_target(&cfg, &uhd), cfg.threshold + 0.5);
+
+        // 1080p 保持用户设置
+        let hd = Meta {
+            width: 1920,
+            height: 1080,
+            fps: 30.0,
+            ..uhd.clone()
+        };
+        let mut cfg2 = test_cfg();
+        assert!(!is_uhd(&hd));
+        assert!(!auto_relax_tolerance(&mut cfg2, &hd));
+        assert_eq!(cfg2.vmaf_tol_down, DEFAULT_VMAF_TOL_DOWN);
+        assert_eq!(cfg2.vmaf_tol_up, DEFAULT_VMAF_TOL_UP);
+        assert_eq!(curve_target(&cfg2, &hd), cfg2.threshold);
+
+        // 竖屏 2160x3840 也算 4K
+        let vertical = Meta {
+            width: 2160,
+            height: 3840,
+            ..uhd.clone()
+        };
+        assert!(is_uhd(&vertical));
+    }
+
+    #[test]
     fn test_bisect_next_rules() {
         let none = |_: u32| false;
 

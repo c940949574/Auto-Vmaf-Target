@@ -365,13 +365,16 @@ fn search_one(
         // 去掉重复码率点，保证模型看到的是分散样本
         pts.dedup_by(|a, b| (a.0 - b.0).abs() < 1.0);
         if let Some(curve) = fit_rate_curve(&pts)
-            && let Some(pred) = curve.rate_for(cfg.threshold)
+            && let Some(pred) = curve.rate_for(curve_target(cfg, meta))
         {
             let guess = snap_kbps(pred.round() as u32);
             if guess > lo && guess < hi && !cache.contains_key(&guess) {
                 log(&format!(
                     "   率失真拟合预测 {} kbps 可达 VMAF {:.1}（Vmax={:.1}, p={:.2}）",
-                    guess, cfg.threshold, curve.vmax, curve.p
+                    guess,
+                    curve_target(cfg, meta),
+                    curve.vmax,
+                    curve.p
                 ));
                 let s = evaluate(
                     cfg,
@@ -562,6 +565,35 @@ fn probe_rates(rates: &[u32], meta: &Meta, count: usize) -> Vec<u32> {
     }
 }
 
+/// 2160p 及以上按 4K 处理（与 `recommend_model` 的判定口径一致）。
+pub(crate) fn is_uhd(meta: &Meta) -> bool {
+    meta.width >= 3840 || meta.height >= 2160
+}
+
+/// 4K 素材放宽 VMAF 容差：默认 -0.2/+0.4 太窄。
+///
+/// 实测 4K 低码率段存在「qp 打满的平台 + 台阶」：名义 3400~3900 kbps 实际都只出
+/// 2.8 Mbps、VMAF 卡在 88.9，3950 才跳到 91.5。窄容差会把这类本来能用的点判成
+/// 不达标，逼着多探好几轮，所以 4K 统一改成 -0.5/+1.0。
+pub(crate) fn auto_relax_tolerance(cfg: &mut SearchConfig, meta: &Meta) -> bool {
+    if !is_uhd(meta) {
+        return false;
+    }
+    cfg.vmaf_tol_down = 0.5;
+    cfg.vmaf_tol_up = 1.0;
+    true
+}
+
+/// 曲线法求码率的目标分：4K 的率失真曲线在中段明显上凸，按目标分直接求会系统性偏低，
+/// 往上抬 0.5 分求码率，预测点更贴近实际达标档。
+pub(crate) fn curve_target(cfg: &SearchConfig, meta: &Meta) -> f64 {
+    if is_uhd(meta) {
+        cfg.threshold + 0.5
+    } else {
+        cfg.threshold
+    }
+}
+
 /// 从码率阶梯里挑分散的探测点（默认低 / 中 / 高），用于拟合率失真曲线。
 /// 实测：3~4 个分散点预测 92.5 码率误差 0.1%~4.9%；集中低码率点误差达 17%~41%。
 fn spread_probes(rates: &[u32], count: usize) -> Vec<u32> {
@@ -692,13 +724,15 @@ fn search_one_curve(
             Some(c) => c,
             None => break,
         };
-        let pred = match curve.rate_for(cfg.threshold) {
+        // 4K 按「目标 +0.5」求码率（曲线中段上凸，按目标分求会偏低）
+        let pred_target = curve_target(cfg, meta);
+        let pred = match curve.rate_for(pred_target) {
             Some(r) if r.is_finite() => r,
             _ => {
                 // 目标 VMAF 超过饱和上限 Vmax：不可达，直接给最高码率
                 log(&format!(
                     "   曲线法：目标 {:.1} 超过饱和上限 Vmax={:.1}，不可达",
-                    cfg.threshold, curve.vmax
+                    pred_target, curve.vmax
                 ));
                 best = Some(cap);
                 break;
@@ -710,11 +744,12 @@ fn search_one_curve(
             break;
         }
         log(&format!(
-            "   曲线法第{}轮：拟合预测 {} kbps（Vmax={:.1}, p={:.2}）",
+            "   曲线法第{}轮：拟合预测 {} kbps（Vmax={:.1}, p={:.2}，目标 {:.1}）",
             round + 1,
             guess,
             curve.vmax,
-            curve.p
+            curve.p,
+            pred_target
         ));
         let s = evaluate(
             cfg,
@@ -906,6 +941,19 @@ where
     log(&bitrate_source_note(&meta, cfg.bitrate_max));
 
     let mut cfg = cfg.clone();
+    // 4K 自动放宽容差并抬高曲线目标；批处理时每个文件按自己的分辨率各判各的
+    if auto_relax_tolerance(&mut cfg, &meta) {
+        log(&format!(
+            "输入为 4K（{}x{}）：VMAF 容差由 -{:.1}/+{:.1} 自动切换为 -{:.1}/+{:.1}，曲线法按目标 {:.1} 拟合",
+            meta.width,
+            meta.height,
+            crate::DEFAULT_VMAF_TOL_DOWN,
+            crate::DEFAULT_VMAF_TOL_UP,
+            cfg.vmaf_tol_down,
+            cfg.vmaf_tol_up,
+            curve_target(&cfg, &meta)
+        ));
+    }
     // 判定指标含 SSIM 时必须真的算 SSIM，否则判定会永远拿到 None
     if cfg.target.needs_ssim() && !cfg.metrics.ssim {
         log("判定指标含 SSIM，已自动启用 SSIM 计算");

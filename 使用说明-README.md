@@ -55,6 +55,8 @@
 ### 6. 这个测试版改了什么
 
 - 曲线法首轮探测点改成按「经验目标码率」取点（码率上限的 0.5× / 1× / 4× 附近），4K 从 `2000 / 8000 / 48000` 变成 `4000 / 8000 / 32000`，不再跳过 4000 档
+- **4K（2160p 及以上）自动把 VMAF 容差放宽为 −0.5 / +1.0**（默认 −0.2 / +0.4），日志会写一行「输入为 4K…容差自动切换」；批处理时每个文件按自己的分辨率各判各的
+- **4K 曲线法按「目标 VMAF + 0.5」求码率**，预测点更贴近实际达标档
 - 测评完成后自动把达标码率回填到「码率上限」
 - 想恢复旧选点：设环境变量 `AVT_PROBE_RULE=default`
 
@@ -121,6 +123,8 @@ Pick your own output folder; source files are never overwritten.
 ### 6. What's new in this test build
 
 - First-round probe points now follow an expected target bitrate (0.5× / 1× / 4× of it). For 4K that means `4000 / 8000 / 32000` instead of `2000 / 8000 / 48000`, so the 4000 tier is no longer skipped.
+- **4K (2160p and above) automatically widens the VMAF tolerance to −0.5 / +1.0** (default −0.2 / +0.4); a log line records the switch, and in batch mode every file is judged by its own resolution.
+- **For 4K the curve search targets VMAF + 0.5** when solving for a bitrate, which lands closer to the real passing tier.
 - The passing bitrate is auto-filled into the "码率上限" field after a search.
 - Restore the old selection with the environment variable `AVT_PROBE_RULE=default`.
 
