@@ -24,29 +24,6 @@ pub fn local_ffmpeg_candidates() -> Vec<std::path::PathBuf> {
     vec![dir.join(name), dir.join("ffmpeg").join(name)]
 }
 
-#[cfg(test)]
-mod local_ffmpeg_tests {
-    use super::*;
-
-    #[test]
-    fn local_candidates_sit_beside_and_under_exe() {
-        let c = local_ffmpeg_candidates();
-        assert_eq!(c.len(), 2, "同目录 + 子目录各一条");
-        let dir = std::env::current_exe()
-            .unwrap()
-            .parent()
-            .unwrap()
-            .to_path_buf();
-        assert_eq!(c[0].parent().unwrap(), dir, "第一条在 exe 同目录");
-        assert_eq!(
-            c[1].parent().unwrap(),
-            dir.join("ffmpeg"),
-            "第二条在 exe 目录/ffmpeg"
-        );
-        assert_eq!(c[0].file_name().unwrap(), c[1].file_name().unwrap());
-    }
-}
-
 const HW_BACKENDS: &[&str] = &[
     "nvenc",
     "qsv",
@@ -291,4 +268,27 @@ pub fn rate_control_args(codec: &str, kbps: u32) -> Vec<String> {
         v.extend(["-bufsize".to_string(), format!("{}k", kbps * 2)]);
     }
     v
+}
+
+#[cfg(test)]
+mod local_ffmpeg_tests {
+    use super::*;
+
+    #[test]
+    fn local_candidates_sit_beside_and_under_exe() {
+        let c = local_ffmpeg_candidates();
+        assert_eq!(c.len(), 2, "同目录 + 子目录各一条");
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(c[0].parent().unwrap(), dir, "第一条在 exe 同目录");
+        assert_eq!(
+            c[1].parent().unwrap(),
+            dir.join("ffmpeg"),
+            "第二条在 exe 目录/ffmpeg"
+        );
+        assert_eq!(c[0].file_name().unwrap(), c[1].file_name().unwrap());
+    }
 }
