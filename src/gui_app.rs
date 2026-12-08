@@ -2524,6 +2524,12 @@ impl App {
                     // 整片压缩的默认码率跟着建议值走，用户可以再改
                     if let Some(best) = global_recommendation(&self.rows) {
                         self.full_kbps = best;
+                        // 同时回填「码率上限」框：测评完直接拿这个数去压全片/复测，
+                        // 不用手抄。只在有达标片段时填，没达标时保留用户原来的上限。
+                        self.bitrate_max_expr = best.to_string();
+                        self.log.push(format!(
+                            "已把达标码率 {best} kbps 填入「码率上限」（全片压缩默认码率同步更新）"
+                        ));
                     }
                     if cancelled {
                         self.log.push("已停止搜索，保留已完成结果".into());
