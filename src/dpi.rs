@@ -17,6 +17,9 @@ mod imp {
     use std::ffi::c_void;
 
     const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    /// 系统级感知：整块屏幕按主屏密度渲染，跨屏交给 Windows 位图缩放。
+    /// 代价是界面会糊，好处是跨屏时窗口尺寸寸步不动、绝不闪。
+    const DPI_AWARENESS_CONTEXT_SYSTEM_AWARE: isize = -2;
     const MDT_EFFECTIVE_DPI: i32 = 0;
     const LOGPIXELSX: i32 = 88;
     const SPI_GETWORKAREA: u32 = 0x0030;
@@ -41,6 +44,13 @@ mod imp {
         bottom: i32,
     }
 
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    struct Point {
+        x: i32,
+        y: i32,
+    }
+
     #[link(name = "user32")]
     unsafe extern "system" {
         fn SetProcessDpiAwarenessContext(value: isize) -> i32;
@@ -50,6 +60,7 @@ mod imp {
         fn GetDpiForSystem() -> u32;
         fn GetDpiForWindow(hwnd: *mut c_void) -> u32;
         fn MonitorFromWindow(hwnd: *mut c_void, flags: u32) -> *mut c_void;
+        fn MonitorFromPoint(pt: Point, flags: u32) -> *mut c_void;
         fn SystemParametersInfoW(action: u32, param: u32, data: *mut c_void, win_ini: u32) -> i32;
         fn EnumDisplayMonitors(
             hdc: *mut c_void,
@@ -74,6 +85,7 @@ mod imp {
             cy: i32,
             flags: u32,
         ) -> i32;
+        fn GetAsyncKeyState(vkey: i32) -> i16;
     }
 
     #[link(name = "gdi32")]
@@ -98,11 +110,29 @@ mod imp {
         flags: u32,
     }
 
-    /// 让进程按 Per-Monitor V2 做 DPI 感知；老系统逐级回退。
+    /// 让进程声明 DPI 感知；老系统逐级回退。
+    ///
+    /// 默认是**系统级感知**：所有屏共用主屏密度，跨屏时 Windows 只做位图拉伸，
+    /// 窗口尺寸在换屏瞬间一动不动——实测下来唯一「完全不抽、不甩」的做法。
+    /// 代价是副屏（缩放比主屏低时）字会发虚。
+    ///
+    /// 设 `AVT_PER_MONITOR_DPI=1` 启动可切回 Per-Monitor V2（每块屏各自清晰渲染），
+    /// 但那样换屏时 winit 会按逻辑尺寸重算窗口大小，混合缩放下必然抖动，属实验选项。
     pub fn enable_awareness() {
+        let per_monitor = std::env::var_os("AVT_PER_MONITOR_DPI").is_some();
         unsafe {
-            let a = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let b = if a == 0 { SetProcessDpiAwareness(2) } else { 0 };
+            let ctx = if per_monitor {
+                DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+            } else {
+                DPI_AWARENESS_CONTEXT_SYSTEM_AWARE
+            };
+            let a = SetProcessDpiAwarenessContext(ctx);
+            // PROCESS_DPI_AWARE：2=每屏 1=系统
+            let b = if a == 0 {
+                SetProcessDpiAwareness(if per_monitor { 2 } else { 1 })
+            } else {
+                0
+            };
             let c = if a == 0 && b != 0 {
                 SetProcessDPIAware()
             } else {
@@ -112,7 +142,12 @@ mod imp {
                 let mut aware = -1i32;
                 let hr = GetProcessDpiAwareness(GetCurrentProcess(), &mut aware);
                 eprintln!(
-                    "DPI 感知：设置 pmlv2={a} shcore={b} legacy={c}；当前级别={aware}（hr={hr}，0=不感知 1=系统 2=每屏）主屏 dpi={} 系统 dpi={}",
+                    "DPI 感知：模式={} 设置 pmlv2={a} shcore={b} legacy={c}；当前级别={aware}（hr={hr}，0=不感知 1=系统 2=每屏）主屏 dpi={} 系统 dpi={}",
+                    if per_monitor {
+                        "每屏（清晰，跨屏会重排）"
+                    } else {
+                        "系统级（跨屏不动，副屏略虚）"
+                    },
                     dpi_of_primary(),
                     GetDpiForSystem()
                 );
@@ -320,6 +355,82 @@ mod imp {
         Some([w, h, cw, ch])
     }
 
+    /// 只改窗口物理尺寸、不动位置（跨屏保持大小用）。
+    /// 和 `resize_main_window` 的区别：这里不夹取、不移动，调用方自己决定尺寸。
+    pub fn set_window_size_px(w_px: i32, h_px: i32) -> bool {
+        let Some(hwnd) = main_window() else {
+            return false;
+        };
+        unsafe {
+            SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0,
+                0,
+                w_px.max(1),
+                h_px.max(1),
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            ) != 0
+        }
+    }
+
+    /// 当前主窗口的物理矩形 `[x, y, w, h]`（屏幕坐标），排查跨屏问题时用。
+    pub fn window_rect_px() -> Option<[i32; 4]> {
+        let hwnd = main_window()?;
+        let mut cur = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut cur) } == 0 {
+            return None;
+        }
+        Some([
+            cur.left,
+            cur.top,
+            cur.right - cur.left,
+            cur.bottom - cur.top,
+        ])
+    }
+
+    /// 窗口是否完整地待在某一块显示器里。
+    ///
+    /// 窗口横跨两块缩放不同的屏时，Windows 会在 100%/200% 之间反复判定 DPI，
+    /// 这时候任何「跨屏保持尺寸」的纠正都会跟着来回改，窗口就在两档尺寸之间抽搐。
+    /// 所以调用方只在返回 true 时才动手。
+    pub fn window_on_single_monitor() -> bool {
+        let Some(hwnd) = main_window() else {
+            return true;
+        };
+        let mut r = Rect::default();
+        if unsafe { GetWindowRect(hwnd, &mut r) } == 0 {
+            return true;
+        }
+        let pt = Point {
+            x: (r.left + r.right) / 2,
+            y: (r.top + r.bottom) / 2,
+        };
+        let monitor = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        if monitor.is_null() {
+            return true;
+        }
+        let mut info = MonitorInfo {
+            size: std::mem::size_of::<MonitorInfo>() as u32,
+            monitor: Rect::default(),
+            work: Rect::default(),
+            flags: 0,
+        };
+        if unsafe { GetMonitorInfoW(monitor, &mut info) } == 0 {
+            return true;
+        }
+        r.left >= info.monitor.left
+            && r.top >= info.monitor.top
+            && r.right <= info.monitor.right
+            && r.bottom <= info.monitor.bottom
+    }
+
+    /// 当前鼠标左键是否按着。拖动窗口时按住标题栏，用它判断「还在拖，先别动尺寸」。
+    pub fn mouse_left_down() -> bool {
+        const VK_LBUTTON: i32 = 0x01;
+        unsafe { GetAsyncKeyState(VK_LBUTTON) < 0 }
+    }
+
     /// 请求尺寸夹到窗口所在显示器的工作区内（留 4% 边），并保证不小于最小窗口。
     fn clamp_to_work_area(hwnd: *mut c_void, w: i32, h: i32) -> (Option<Rect>, i32, i32) {
         let Some(work) = monitor_work_rect(hwnd) else {
@@ -377,8 +488,15 @@ mod imp {
 #[cfg(windows)]
 pub use imp::{
     DESIGN_SIZE, clamp_window_to_work_area, enable_awareness, initial_inner_size, list_monitors,
-    resize_main_window, resize_to_design, scale_of_monitor, scale_of_window, system_scale,
+    mouse_left_down, resize_main_window, resize_to_design, scale_of_monitor, scale_of_window,
+    set_window_size_px, system_scale, window_on_single_monitor, window_rect_px,
 };
+
+#[cfg(not(windows))]
+/// 非 Windows 不做跨屏拦尺寸，永远当「单屏」处理。
+pub fn window_on_single_monitor() -> bool {
+    true
+}
 
 #[cfg(not(windows))]
 /// 设计尺寸（逻辑像素），各平台一致。
@@ -397,6 +515,22 @@ pub fn resize_to_design(_ppp: f32) -> bool {
 #[cfg(not(windows))]
 pub fn clamp_window_to_work_area() -> Option<[i32; 4]> {
     None
+}
+
+#[cfg(not(windows))]
+pub fn window_rect_px() -> Option<[i32; 4]> {
+    None
+}
+
+#[cfg(not(windows))]
+pub fn set_window_size_px(_w: i32, _h: i32) -> bool {
+    false
+}
+
+#[cfg(not(windows))]
+/// 非 Windows 没有跨屏 DPI 弹跳这回事，也不用判断拖动。
+pub fn mouse_left_down() -> bool {
+    false
 }
 
 #[cfg(not(windows))]

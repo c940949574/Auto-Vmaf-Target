@@ -4,10 +4,48 @@
 
 use crate::config::EncoderKind;
 
-pub const FFMPEG_CANDIDATES: &[&str] = &[
-    r"E:\AI-models\ffmpeg-v1\ffmpeg-master-latest-win64-gpl-shared\bin\ffmpeg.exe",
-    r"E:\AI-models\_installers\_ffmpeg\ffmpeg-9.1-full_build\bin\ffmpeg.exe",
-];
+/// 程序自己身边的 ffmpeg：`<exe 目录>\ffmpeg.exe` 和 `<exe 目录>\ffmpeg\ffmpeg.exe`。
+///
+/// 便携包是最常见的用法——把 ffmpeg 解压到程序旁边或 `ffmpeg\` 子目录，
+/// 拷到任何机器都能跑，不必改 PATH、也不用每次传 `--ffmpeg`。
+/// 返回顺序即查找优先级：同目录优先，其次子目录。
+pub fn local_ffmpeg_candidates() -> Vec<std::path::PathBuf> {
+    let name = if cfg!(windows) {
+        "ffmpeg.exe"
+    } else {
+        "ffmpeg"
+    };
+    let Some(dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+    else {
+        return Vec::new();
+    };
+    vec![dir.join(name), dir.join("ffmpeg").join(name)]
+}
+
+#[cfg(test)]
+mod local_ffmpeg_tests {
+    use super::*;
+
+    #[test]
+    fn local_candidates_sit_beside_and_under_exe() {
+        let c = local_ffmpeg_candidates();
+        assert_eq!(c.len(), 2, "同目录 + 子目录各一条");
+        let dir = std::env::current_exe()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        assert_eq!(c[0].parent().unwrap(), dir, "第一条在 exe 同目录");
+        assert_eq!(
+            c[1].parent().unwrap(),
+            dir.join("ffmpeg"),
+            "第二条在 exe 目录/ffmpeg"
+        );
+        assert_eq!(c[0].file_name().unwrap(), c[1].file_name().unwrap());
+    }
+}
 
 const HW_BACKENDS: &[&str] = &[
     "nvenc",

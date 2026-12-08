@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 
 use crate::config::Meta;
 use crate::control::{PidGuard, ensure_not_stopped, stop_requested};
-use crate::encoder::FFMPEG_CANDIDATES;
 use crate::util::parse_ratio;
 
 #[derive(Deserialize)]
@@ -149,12 +148,13 @@ pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
     let mut candidates: Vec<PathBuf> = match explicit {
         Some(p) => vec![p.to_path_buf()],
         None => {
-            let mut v: Vec<PathBuf> = FFMPEG_CANDIDATES.iter().map(PathBuf::from).collect();
+            // 只认程序身边的目录（便携包）与 PATH：不写死任何开发机绝对路径
             let exe_name = if cfg!(windows) {
                 "ffmpeg.exe"
             } else {
                 "ffmpeg"
             };
+            let mut v: Vec<PathBuf> = crate::local_ffmpeg_candidates();
             if let Some(p) = which_in_path(exe_name) {
                 v.push(p);
             }
@@ -205,8 +205,8 @@ pub fn find_ffmpeg(explicit: Option<&Path>) -> Result<(PathBuf, PathBuf)> {
         msg.push_str(&format!("--ffmpeg 指定的 {} 无法使用。\n", p.display()));
     } else {
         msg.push_str("找过这些位置：\n");
-        for c in FFMPEG_CANDIDATES {
-            msg.push_str(&format!("  - {c}\n"));
+        for c in crate::local_ffmpeg_candidates() {
+            msg.push_str(&format!("  - {}\n", c.display()));
         }
         msg.push_str("  - PATH\n");
     }

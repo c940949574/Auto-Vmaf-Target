@@ -661,6 +661,14 @@ pub struct App {
     started: Instant,
     /// 上次检查系统主题的时刻（跟随系统时每 5 秒一次）
     last_theme_check: Instant,
+    /// DPI 探针：上一次记录过的 (native, ppp, 窗口 x, y, w, h)，值没变就不重复写
+    dpi_probe_last: Option<(f32, f32, i32, i32, i32, i32)>,
+    /// 上一帧的窗口物理矩形（换屏时拿它当「跨屏前的尺寸」）
+    last_rect: [i32; 4],
+    /// 换屏后要把窗口恢复成的物理尺寸；`None` = 没有待办
+    keep_size: Option<[i32; 2]>,
+    /// 还要等几帧再恢复（等 winit 把 DPI 那一下处理完）
+    keep_wait: u8,
 }
 
 #[cfg(target_os = "android")]
@@ -1054,6 +1062,10 @@ impl App {
             size_fix: 0,
             started: Instant::now(),
             last_theme_check: Instant::now(),
+            dpi_probe_last: None,
+            last_rect: [0, 0, 0, 0],
+            keep_size: None,
+            keep_wait: 0,
         }
     }
 
@@ -1180,28 +1192,67 @@ impl App {
         ctx.set_pixels_per_point(native * z);
         // 窗口大小保持不动（用户自己拖过就尊重它），只在启动时兜底一次别跑到屏外
         self.size_fix = 1;
-        self.log.push(format!(
-            "界面像素密度 {:.2}（系统 {native:.2} × 界面 {z:.2}），系统缩放 {:.0}%",
-            native * z,
-            crate::dpi::system_scale() * 100.0
-        ));
+        self.log.push(format!("界面像素密度 {:.2}", native * z));
         self.dpi_debug("restore", ctx);
     }
 
     /// 窗口被拖到另一块屏（或系统缩放被改）时 native 密度会变，
     /// 这里按「新密度 × 界面缩放」重算，避免在 100% 屏上设的缩放带到 150% 屏就错位。
+    ///
+    /// 跨屏时 Windows 会按「逻辑尺寸不变」重算窗口物理尺寸（200%→100% 直接缩一半），
+    /// 视觉上就是窗口猛地一跳。这里记下换屏前的物理尺寸，等系统处理完再恢复，
+    /// 做到「拖过去窗口还是那么大」，只有界面密度变。
     fn sync_zoom(&mut self, ctx: &egui::Context) {
         if self.zoom_restore {
             return;
         }
         let native = ctx.native_pixels_per_point().unwrap_or(1.0).max(0.5);
-        let target = native * Self::clamp_zoom(self.ui_zoom);
-        if (ctx.pixels_per_point() - target).abs() <= 0.05 {
-            self.zoom_base = native;
-            return;
+        // 最大化/全屏时别插手：SetWindowPos 会把窗口还原成普通大小
+        let maximizing = ctx.input(|i| {
+            let v = i.viewport();
+            v.maximized.unwrap_or(false) || v.fullscreen.unwrap_or(false)
+        });
+        let changed = self.zoom_base > 0.0 && (native - self.zoom_base).abs() > 0.01;
+        // 鼠标按着 = 正在拖窗口。拖动过程中一律不插手：既不改尺寸、也不重置倒数，
+        // 免得和系统的换屏动作抢着改，窗口在屏边上反复抽搐。
+        let dragging = crate::dpi::mouse_left_down();
+        // 窗口横跨两块屏边界时 DPI 会来回判定，谁纠正谁抽，这时候彻底不动
+        let single = crate::dpi::window_on_single_monitor();
+        if changed && !maximizing && single {
+            // 只在没有待办时记基准：连续跨屏时 last_rect 已经是可靠的那个尺寸，
+            // 别被系统刚改出来的中间值（803x504 / 3194x1993）污染
+            if self.keep_size.is_none() {
+                let [_, _, w, h] = self.last_rect;
+                if w > 0 && h > 0 {
+                    self.keep_size = Some([w, h]);
+                }
+            }
+            // 松手后密度连续稳定十几帧（约 0.3 秒）才纠正，宁可慢一点也别抖
+            self.keep_wait = 12;
+            ctx.request_repaint();
         }
         self.zoom_base = native;
-        ctx.set_pixels_per_point(target);
+        // 不再每帧手动重设 ppp：egui 的 ppp = zoom_factor × native，
+        // native 跨屏变化后 zoom_factor 不变，密度自己就跟上了（实测 0.70 / 1.40 都对）。
+        if let Some([w, h]) = self.keep_size {
+            ctx.request_repaint();
+            if changed || dragging || !single {
+                // 还在换屏、还在拖、或窗口正横跨两块屏，这一帧不倒数
+            } else if self.keep_wait > 0 {
+                self.keep_wait -= 1;
+            } else {
+                self.keep_size = None;
+                if maximizing {
+                    return;
+                }
+                if let Some([_, _, cw, ch]) = crate::dpi::window_rect_px()
+                    && (cw, ch) != (w, h)
+                {
+                    crate::dpi::set_window_size_px(w, h);
+                    self.dpi_debug("keep-size", ctx);
+                }
+            }
+        }
     }
 
     /// 启动兜底：窗口比工作区还大、或有一半跑到屏幕外时，夹回工作区内。
@@ -1231,12 +1282,62 @@ impl App {
     #[cfg(target_os = "android")]
     fn fix_window_size(&mut self, _ctx: &egui::Context) {}
 
+    /// 跨屏 DPI 探针：native / ppp / 窗口物理矩形，任一变化就追加一行到
+    /// `%TEMP%\avt_dpi_probe.log`。只在 `AVT_DPI_DEBUG=1` 时工作，平时零输出。
+    fn dpi_probe(&mut self, ctx: &egui::Context) {
+        if std::env::var_os("AVT_DPI_DEBUG").is_none() {
+            return;
+        }
+        let native = ctx.native_pixels_per_point().unwrap_or(-1.0);
+        let ppp = ctx.pixels_per_point();
+        let rect = crate::dpi::window_rect_px().unwrap_or([0, 0, 0, 0]);
+        let key = (native, ppp, rect[0], rect[1], rect[2], rect[3]);
+        if self.dpi_probe_last == Some(key) {
+            return;
+        }
+        self.dpi_probe_last = Some(key);
+        let line = format!(
+            "t={:.2}s native={native:.2} ppp={ppp:.2} zoom={:.2} rect=({},{},{}x{})\n",
+            self.started.elapsed().as_secs_f64(),
+            self.ui_zoom,
+            rect[0],
+            rect[1],
+            rect[2],
+            rect[3]
+        );
+        let path = std::env::temp_dir().join("avt_dpi_probe.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = f.write_all(line.as_bytes());
+        }
+    }
+
     /// 每帧开头处理外观：主题跟随、恢复缩放、换屏纠正、窗口尺寸兜底、快捷键。
+    ///
+    /// 对照组开关：设 `AVT_BARE_DPI=1` 启动时，除了「启动时设一次界面缩放」之外，
+    /// 一律不碰窗口尺寸和密度，完全交给 eframe / winit 自己处理。
+    /// 用来分辨跨屏那一闪到底是我们造成的，还是系统那一下必然的。
     fn handle_view(&mut self, ctx: &egui::Context) {
+        let bare = std::env::var_os("AVT_BARE_DPI").is_some();
         self.tick_system_theme(ctx);
         self.restore_zoom(ctx);
+        if bare {
+            self.dpi_probe(ctx);
+            return;
+        }
         self.sync_zoom(ctx);
         self.fix_window_size(ctx);
+        self.dpi_probe(ctx);
+        // 记下这一帧的物理矩形：下一帧检测到 native 变化时，拿它当「跨屏前尺寸」。
+        // 有待办（keep_size）时不记，免得把系统改出来的中间尺寸当基准
+        if self.keep_size.is_none()
+            && let Some(r) = crate::dpi::window_rect_px()
+        {
+            self.last_rect = r;
+        }
 
         let cmd = egui::Modifiers {
             command: true,
@@ -1276,16 +1377,32 @@ impl App {
         ui.push_id("ui_zoom_menu", |ui| {
             ui.menu_button(format!("{}%", (cur_zoom * 100.0).round() as i32), |ui| {
                 ui.label(
-                    egui::RichText::new("界面缩放（只影响界面，不改窗口尺寸）")
+                    egui::RichText::new("界面缩放（只影响界面文字与布局，不改窗口尺寸）")
                         .small()
                         .weak(),
                 );
+                // 百分比直接输入：Ctrl+滚轮/档位是粗调，这里可以打任意值
+                let mut pct = (cur_zoom * 100.0).round();
+                ui.horizontal(|ui| {
+                    ui.label("界面大小");
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut pct)
+                                .range(70.0..=200.0)
+                                .speed(1.0)
+                                .suffix("%"),
+                        )
+                        .changed()
+                    {
+                        self.set_zoom(&ctx, pct / 100.0);
+                    }
+                });
+                let sys = crate::dpi::system_scale() * 100.0;
                 ui.label(
                     egui::RichText::new(format!(
-                        "系统缩放 {:.0}% × 界面 {:.0}% = 实际 {:.0}%",
-                        crate::dpi::system_scale() * 100.0,
+                        "系统缩放 {sys:.0}% × 界面 {:.0}% = 实际 {:.0}%",
                         cur_zoom * 100.0,
-                        crate::dpi::system_scale() * cur_zoom * 100.0
+                        sys * cur_zoom
                     ))
                     .small()
                     .weak(),
@@ -1334,7 +1451,7 @@ impl App {
             .response
             .on_hover_text(format!(
                 "界面缩放：Ctrl + / Ctrl - / Ctrl 0，或 Ctrl + 滚轮，范围 70%~200%\n\
-             实际放大 = 系统缩放 {:.0}% × 界面 {:.0}%",
+                 实际放大 = 系统缩放 {:.0}% × 界面 {:.0}%",
                 crate::dpi::system_scale() * 100.0,
                 cur_zoom * 100.0
             ));
