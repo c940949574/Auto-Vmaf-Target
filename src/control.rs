@@ -6,8 +6,7 @@ use anyhow::{Result, bail};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::config::{EncoderKind, SearchConfig};
-use crate::encoder::encoder_kind_of;
+use crate::config::SearchConfig;
 
 pub(crate) fn is_cancelled(cfg: &SearchConfig) -> bool {
     cfg.cancel
@@ -97,20 +96,42 @@ pub fn request_stop(hard: bool) -> u8 {
     cur
 }
 
+/// 并行度上限：实测桌面高端显卡的硬件编码也能并发，但再多对单卡没收益，
+/// 反而容易把显存/编码队列打满，所以封在 3。
+pub const MAX_PARALLEL: usize = 3;
+
 pub fn auto_parallel() -> usize {
     std::thread::available_parallelism()
-        .map(|n| (n.get() / 4).clamp(1, 4))
+        .map(|n| (n.get() / 4).clamp(1, MAX_PARALLEL))
         .unwrap_or(1)
 }
 
-pub fn effective_parallel(cfg: &SearchConfig) -> usize {
-    let is_sw = matches!(encoder_kind_of(&cfg.codec), EncoderKind::Software);
-    if !is_sw {
-        return 1;
-    }
-    if cfg.parallel == 0 {
+/// 并行度规整：`0`（旧配置/未设）按 CPU 推算，其余夹在 `1..=MAX_PARALLEL`。
+pub fn clamp_parallel(v: usize) -> usize {
+    if v == 0 {
         auto_parallel()
     } else {
-        cfg.parallel.clamp(1, 16)
+        v.clamp(1, MAX_PARALLEL)
+    }
+}
+
+/// 真正生效的并行度：软硬件编码器都走同一条规整——硬件编码不再强制串行
+/// （实测 NVENC 2~3 路并发可用）。
+pub fn effective_parallel(cfg: &SearchConfig) -> usize {
+    clamp_parallel(cfg.parallel)
+}
+
+#[cfg(test)]
+mod parallel_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_capped_at_three() {
+        assert_eq!(clamp_parallel(9), MAX_PARALLEL, "超上限要夹到 3");
+        assert_eq!(clamp_parallel(2), 2);
+        assert_eq!(clamp_parallel(3), 3);
+        assert_eq!(clamp_parallel(1), 1);
+        // 0 = 旧配置的「自动」，也得封顶
+        assert!((1..=MAX_PARALLEL).contains(&clamp_parallel(0)));
     }
 }

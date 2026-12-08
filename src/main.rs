@@ -112,8 +112,8 @@ struct Args {
     #[arg(long)]
     binary: bool,
 
-    /// 并行度（仅 CPU 软件编码器生效；0 = 自动，硬件编码固定串行）
-    #[arg(long, default_value_t = 0)]
+    /// 并行度 1~3（默认 1，最稳）；硬件编码同样生效，高端显卡可用 2~3。0 = 按 CPU 推算（封顶 3）
+    #[arg(long, default_value_t = 1)]
     parallel: usize,
 
     /// 不计算 PSNR（默认开；走 libvmaf 特征，几乎不增加耗时）

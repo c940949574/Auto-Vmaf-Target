@@ -330,7 +330,7 @@ impl Default for GuiPrefs {
             random_clips: 0,
             seed: 1,
             max_iter: 7,
-            parallel: 0,
+            parallel: 1,
             m_xpsnr: false,
             m_psnr: true,
             m_ssim: true,
@@ -447,6 +447,8 @@ impl GuiPrefs {
         self.clip = self.clip.clamp(2.0, 60.0);
         self.clip_skip = self.clip_skip.clamp(1, 60);
         self.max_iter = self.max_iter.clamp(1, 30);
+        // 默认 1（最稳）；实测高端显卡也能 2~3 路并发，封顶 3
+        self.parallel = self.parallel.clamp(1, 3);
         self.full_skip = self.full_skip.clamp(1, 60);
         self.full_measure_start = self.full_measure_start.clamp(0.0, 86_400.0);
         self.full_measure_sec = self.full_measure_sec.clamp(0.0, 86_400.0);
@@ -3316,21 +3318,9 @@ impl eframe::App for App {
                     }
                 });
                 ui.horizontal(|ui| {
-                    let is_sw = self
-                        .encoders
-                        .get(self.enc_idx)
-                        .map(|e| e.kind == crate::EncoderKind::Software)
-                        .unwrap_or(false);
                     ui.label("并行度");
-                    ui.add_enabled(
-                        is_sw,
-                        egui::DragValue::new(&mut self.parallel).range(0..=16),
-                    );
-                    ui.label(if is_sw {
-                        "0 = 自动（仅 CPU 编码生效）"
-                    } else {
-                        "硬件编码固定串行"
-                    });
+                    ui.add(egui::DragValue::new(&mut self.parallel).range(1..=3));
+                    ui.label("1 最稳；高端显卡 / 多核 CPU 可用 2~3");
                 });
                 ui.horizontal(|ui| {
                     ui.label("附加指标");

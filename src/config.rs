@@ -200,7 +200,8 @@ pub struct SearchConfig {
     pub bitrate_min: Option<u32>,
     pub bitrate_max: Option<u32>,
     pub max_iter: usize,
-    /// 并行度；0 = 自动。仅软件编码器生效，硬件编码固定串行。
+    /// 并行度 1~3；默认 1（最稳）。软件与硬件编码器都生效，
+    /// 高端显卡实测 2~3 路并发可用。0 兼容旧配置，按 CPU 线程数推算，同样封顶 3。
     pub parallel: usize,
     /// 附加质量指标（只记录，不参与二分判断）；构建不支持时由 detect_metrics 过滤
     pub metrics: MetricSet,

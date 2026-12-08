@@ -547,7 +547,7 @@ mod tests {
             bitrate_min: None,
             bitrate_max: None,
             max_iter: 7,
-            parallel: 0,
+            parallel: 1,
             metrics: MetricSet {
                 xpsnr: true,
                 psnr: true,
